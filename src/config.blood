@@ -1,0 +1,539 @@
+/// `~/.config/terminal/config.toml`, plus `-o key=value` overrides.
+namespace terminal
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Block, Beam, Underline }
+
+@derive(Copy, Eq, Show)
+pub enum ScrollbarMode {
+    /// Only while scrolled back.
+    Scrolled,
+    Always,
+    Never,
+}
+
+pub struct FontConfig {
+    pub family: str = "monospace"
+    /// Regular, bold, italic and bold italic.
+    pub styles: Vec<str>
+    /// Points.
+    pub size: f32 = 11.0
+    /// Added to the cell height and width, in device pixels.
+    pub adjust_line_height: i32 = 0
+    pub adjust_column_width: i32 = 0
+}
+
+pub struct WindowConfig {
+    /// Space between the text and the border of each window, in logical pixels.
+    pub padding: f32 = 2.0
+    /// Space outside the border of each window, in logical pixels.
+    pub margin: f32 = 0.0
+    /// Border around each window while a tab shows more than one, in logical pixels (at least one
+    /// device pixel unless 0).
+    pub border_width: f32 = 1.0
+    /// Background opacity, 0 to 1.
+    pub opacity: f32 = 1.0
+    /// Logical size until the compositor picks one.
+    pub width: u32 = 640
+    pub height: u32 = 400
+    /// A PNG tiled under the text, at one image pixel per device pixel; empty for none. It keeps
+    /// its own alpha; `opacity` applies to the color behind it.
+    pub background_image: str = ""
+}
+
+@derive(Copy)
+pub struct CursorConfig {
+    pub shape: Shape = .Block
+    /// Seconds per blink phase; 0 disables blinking.
+    pub blink_interval: f32 = 0.5
+    /// Stop blinking after this many seconds without input.
+    pub stop_blinking_after: f32 = 15.0
+    /// Fade in and out instead of switching on and off.
+    pub blink_ease: bool = false
+    /// Milliseconds the cursor must stay still before a jump leaves a trail; 0 disables the trail.
+    pub trail: u32 = 0
+    /// Seconds the trail's leading and trailing edges take to catch up.
+    pub decay_fast: f32 = 0.1
+    pub decay_slow: f32 = 0.4
+    /// Shortest jump, in cells, that leaves a trail.
+    pub trail_start_threshold: f32 = 2.0
+}
+
+@derive(Copy)
+pub struct MouseConfig {
+    /// Copy selected text to the clipboard as soon as it is selected.
+    pub copy_on_select: bool = false
+    /// Lines per wheel detent.
+    pub wheel_scroll_multiplier: f32 = 5.0
+    /// Scales touchpad scrolling.
+    pub touch_scroll_multiplier: f32 = 1.0
+    /// Shift+click selects text even while a program takes the mouse; false sends shift clicks to
+    /// the program.
+    pub shift_overrides_grab: bool = true
+    /// The window under the pointer takes the keyboard focus.
+    pub focus_follows_mouse: bool = false
+}
+
+pub struct OpenAction {
+    /// URL schemes ("file", "https"); empty matches any.
+    pub protocol: Vec<str>
+    /// MIME types of local files, "type/*" globs allowed; empty matches any.
+    pub mime: Vec<str>
+    /// The program; `${URL}`, `${FILE_PATH}` and `${FILE}` (the file name) are replaced in each
+    /// argument.
+    pub command: Vec<str>
+    /// Run it in a new terminal window instead of in the background.
+    pub window: bool = false
+    /// Run it over the window the link was clicked in until it exits (kitty's overlay).
+    pub overlay: bool = false
+}
+
+@derive(Copy)
+pub struct ScrollbarConfig {
+    pub mode: ScrollbarMode = .Scrolled
+    /// Width in logical pixels.
+    pub width: f32 = 4.0
+    /// Shortest handle, in lines.
+    pub min_handle_height: f32 = 2.0
+    /// Handle opacity, 0 to 1; the handle has the foreground color.
+    pub opacity: f32 = 0.5
+}
+
+/// kitty's powerline tab bar.
+pub struct TabBarConfig {
+    pub bottom: bool = false
+    pub slanted: bool = false
+    /// Fewest tabs that show the bar.
+    pub min_tabs: u64 = 2
+    /// Before the title of a tab whose windows rang the bell.
+    pub bell_symbol: str = "🔔 "
+    /// Before the title of a tab with new output.
+    pub activity_symbol: str = ""
+}
+
+@derive(Copy)
+pub struct Colors {
+    pub foreground: Option<vt.Rgb> = .None
+    pub background: Option<vt.Rgb> = .None
+    pub selection_foreground: Option<vt.Rgb> = .None
+    pub selection_background: Option<vt.Rgb> = .None
+    pub cursor: Option<vt.Rgb> = .None
+    pub cursor_text: Option<vt.Rgb> = .None
+    /// Underline of a hovered link; default the foreground.
+    pub url: Option<vt.Rgb> = .None
+    pub active_border: Option<vt.Rgb> = .None
+    pub inactive_border: Option<vt.Rgb> = .None
+    /// Border of a window that rang the bell while not focused.
+    pub bell_border: Option<vt.Rgb> = .None
+    pub active_tab_foreground: Option<vt.Rgb> = .None
+    pub active_tab_background: Option<vt.Rgb> = .None
+    pub inactive_tab_foreground: Option<vt.Rgb> = .None
+    pub inactive_tab_background: Option<vt.Rgb> = .None
+    /// Default the background.
+    pub tab_bar_background: Option<vt.Rgb> = .None
+}
+
+pub struct Config {
+    /// The program to run; empty for `$SHELL`.
+    pub shell: str = ""
+    pub scrollback_lines: u64 = 10000
+    pub font: FontConfig
+    pub window: WindowConfig = WindowConfig {}
+    pub cursor: CursorConfig = CursorConfig {}
+    pub mouse: MouseConfig = MouseConfig {}
+    pub colors: Colors = Colors {}
+    /// Palette entries by index.
+    pub palette: Vec<(u8, vt.Rgb)>
+    /// Find URLs in the text, not just OSC 8 hyperlinks.
+    pub detect_urls: bool = true
+    /// Opens a clicked link; the URL is appended.
+    pub open_command: Vec<str>
+    /// How clicked links open, by URL scheme and file type; the first match wins, and
+    /// `open_command` handles the rest.
+    pub open_actions: Vec<OpenAction>
+    /// Run on BEL, at most every 100 ms (a sound player, say).
+    pub bell_command: Vec<str>
+    pub scrollbar: ScrollbarConfig = ScrollbarConfig {}
+    pub tab_bar: TabBarConfig = TabBarConfig {}
+    /// Layouts `next-layout` cycles through; the first is where new tabs start.
+    pub enabled_layouts: Vec<Kind>
+    /// Key combination ("ctrl+shift+c") to action ("copy"); "none" unbinds a default.
+    pub keys: Vec<(str, str)>
+}
+
+pub struct BadSetting { pub message: str }
+
+pub fn Config.new() -> Config {
+    Config {
+        font: FontConfig { styles: ["Regular", "Bold", "Italic", "Bold Italic"] },
+        palette: [],
+        open_command: ["xdg-open"],
+        open_actions: [],
+        bell_command: [],
+        enabled_layouts: [.Splits, .Vertical, .Horizontal, .Grid, .Stack],
+        keys: [],
+    }
+}
+
+pub fn rgb(v: u32) -> vt.Rgb {
+    vt.Rgb { r: (v >> 16 & 255).to_u8(), g: (v >> 8 & 255).to_u8(), b: (v & 255).to_u8() }
+}
+
+/// "#rrggbb", or X11's "rgb:r/g/b" with one to four digits each.
+pub fn parse_color(s: str) -> Option<vt.Rgb> {
+    if s.starts_with("#") {
+        if s.len() != 7 { return .None }
+        let v = std.num.parse_u64_radix(s[1..].clone(), 16) catch { _ => return .None }
+        return .Some(rgb(v.to_u32()))
+    }
+    if !s.starts_with("rgb:") { return .None }
+    let parts = s[4..].clone().split("/")
+    if parts.len() < 3 { return .None }
+    let out: u32 = 0
+    for i in 0..3 {
+        let p = parts[i].clone()
+        if p.is_empty() || p.len() > 4 { return .None }
+        let v = std.num.parse_u64_radix(p, 16) catch { _ => return .None }
+        let max = (std.u64.MAX >> (64 - 4 * p.len()))
+        out = out << 8 | (v * 255 / max).to_u32()
+    }
+    .Some(rgb(out))
+}
+
+/// The configured colors; programs may override them with OSC 4, 10, 11 and 12.
+pub fn Config.vt_palette(c: Config) -> vt.Palette {
+    let p = vt.Palette.default_dark()
+    p.base_ansi = [
+        rgb(0x000000), rgb(0xcc0403), rgb(0x19cb00), rgb(0xcecb00), rgb(0x0d73cc), rgb(0xcb1ed1), rgb(0x0dcdcd),
+        rgb(0xdddddd), rgb(0x767676), rgb(0xf2201f), rgb(0x23fd00), rgb(0xfffd00), rgb(0x1a8fff), rgb(0xfd28ff),
+        rgb(0x14ffff), rgb(0xffffff),
+    ]
+    p.base_fg = c.colors.foreground ?? rgb(0xdddddd)
+    p.base_bg = c.colors.background ?? rgb(0)
+    p.base_cursor = c.colors.cursor ?? p.base_fg
+    for e in c.palette {
+        if e.0 < 16 { p.base_ansi[e.0.to_u64()] = e.1 } else { p.set(.Palette(e.0), e.1) }
+    }
+    p
+}
+
+/// Expands a leading `~/`.
+pub fn expand_home(p: str, home: str) -> str {
+    if p.starts_with("~/") && !home.is_empty() { std.path.join(home, p[2..].clone()) } else { p.clone() }
+}
+
+priv fn glob_mime(pattern: str, mime: str) -> bool {
+    if !pattern.ends_with("/*") { return pattern == mime }
+    mime.starts_with(pattern[..pattern.len() - 1].clone())
+}
+
+/// `mime` is empty when it isn't known.
+pub fn OpenAction.matches(a: OpenAction, scheme: str, mime: str) -> bool {
+    let scheme_ok = a.protocol.is_empty()
+    for p in a.protocol {
+        if std.text.ascii_lower_str(p) == std.text.ascii_lower_str(scheme) { scheme_ok = true }
+    }
+    let mime_ok = a.mime.is_empty()
+    for m in a.mime {
+        if !mime.is_empty() && glob_mime(m, mime) { mime_ok = true }
+    }
+    scheme_ok && mime_ok && !a.command.is_empty()
+}
+
+/// One setting: where it is, for messages, and its value.
+struct Setting {
+    name: str
+    value: toml.Value
+}
+
+priv fn Setting.wrong(s: Setting, want: str) -> BadSetting { BadSetting { message: "${s.name}: expected $want" } }
+
+priv fn Setting.text(s: Setting) -> str fails { BadSetting } {
+    if s.value is .Str { v } { v.clone() } else { fail s.wrong("a string") }
+}
+
+priv fn Setting.flag(s: Setting) -> bool fails { BadSetting } {
+    if s.value is .Bool { v } { v } else { fail s.wrong("true or false") }
+}
+
+priv fn Setting.number(s: Setting) -> f32 fails { BadSetting } {
+    match s.value {
+        .Int { v } => v.to_f64().to_f32(),
+        .Float { v } => v.to_f32(),
+        _ => fail s.wrong("a number"),
+    }
+}
+
+priv fn Setting.whole(s: Setting, low: i64, high: i64) -> i64 fails { BadSetting } {
+    if s.value is .Int { v } {
+        if v >= low && v <= high { return v }
+    }
+    fail s.wrong("a whole number from $low to $high")
+}
+
+priv fn Setting.count(s: Setting) -> u64 fails { BadSetting } { s.whole(0, 0x7fff_ffff)?.to_u64() }
+
+priv fn Setting.items(s: Setting) -> Vec<Setting> fails { BadSetting } {
+    let .Array { items } = s.value else { fail s.wrong("a list") }
+    let out: Vec<Setting> = []
+    for i in items { out.push(Setting { name: s.name.clone(), value: i.clone() }) }
+    out
+}
+
+priv fn Setting.texts(s: Setting) -> Vec<str> fails { BadSetting } {
+    let out: Vec<str> = []
+    for i in s.items()? { out.push(i.text()?) }
+    out
+}
+
+priv fn Setting.color(s: Setting) -> vt.Rgb fails { BadSetting } {
+    let text = s.text()?
+    let .Some(c) = parse_color(text) else { fail BadSetting { message: "${s.name}: not a color: \"$text\" (use \"#rrggbb\")" } }
+    c
+}
+
+priv fn Setting.unknown(s: Setting) -> BadSetting { BadSetting { message: "unknown setting ${s.name}" } }
+
+priv fn Setting.layouts(s: Setting) -> Vec<Kind> fails { BadSetting } {
+    let out: Vec<Kind> = []
+    for t in s.texts()? {
+        out.push(match t {
+            "splits" => .Splits,
+            "vertical" => .Vertical,
+            "horizontal" => .Horizontal,
+            "grid" => .Grid,
+            "stack" => .Stack,
+            _ => fail s.wrong("splits, vertical, horizontal, grid or stack"),
+        })
+    }
+    out
+}
+
+priv fn Setting.open_actions(s: Setting) -> Vec<OpenAction> fails { BadSetting } {
+    let out: Vec<OpenAction> = []
+    for item in s.items()? {
+        let .Table { entries } = item.value else { fail s.wrong("tables") }
+        let a = OpenAction { protocol: [], mime: [], command: [] }
+        for e in entries {
+            let f = Setting { name: "open-actions.${e.key}", value: e.value.clone() }
+            match e.key {
+                "protocol" => a.protocol = f.texts()?,
+                "mime" => a.mime = f.texts()?,
+                "command" => a.command = f.texts()?,
+                "window" => a.window = f.flag()?,
+                "overlay" => a.overlay = f.flag()?,
+                _ => fail f.unknown(),
+            }
+        }
+        out.push(a)
+    }
+    out
+}
+
+priv fn Config.set_color(mut c: Config, s: Setting, key: str) fails { BadSetting } {
+    let v: Option<vt.Rgb> = .Some(s.color()?)
+    match key {
+        "foreground" => c.colors.foreground = v,
+        "background" => c.colors.background = v,
+        "selection-foreground" => c.colors.selection_foreground = v,
+        "selection-background" => c.colors.selection_background = v,
+        "cursor" => c.colors.cursor = v,
+        "cursor-text" => c.colors.cursor_text = v,
+        "url" => c.colors.url = v,
+        "active-border" => c.colors.active_border = v,
+        "inactive-border" => c.colors.inactive_border = v,
+        "bell-border" => c.colors.bell_border = v,
+        "active-tab-foreground" => c.colors.active_tab_foreground = v,
+        "active-tab-background" => c.colors.active_tab_background = v,
+        "inactive-tab-foreground" => c.colors.inactive_tab_foreground = v,
+        "inactive-tab-background" => c.colors.inactive_tab_background = v,
+        "tab-bar-background" => c.colors.tab_bar_background = v,
+        _ => fail s.unknown(),
+    }
+}
+
+priv fn Config.set(mut c: Config, table: str, key: str, s: Setting) fails { BadSetting } {
+    if table == "keys" {
+        c.keys.push((key.clone(), s.text()?))
+        return
+    }
+    if table == "colors.palette" {
+        let v = s.color()?
+        // Other names are ignored, as they always were.
+        let i = std.num.parse_u8(key) catch { _ => return }
+        c.palette.push((i, v))
+        return
+    }
+    match s.name {
+        "shell" => c.shell = s.text()?,
+        "scrollback-lines" => c.scrollback_lines = s.count()?,
+        "enabled-layouts" => c.enabled_layouts = s.layouts()?,
+        "open-actions" => c.open_actions = s.open_actions()?,
+        "font.family" => c.font.family = s.text()?,
+        "font.style" => c.font.styles[0] = s.text()?,
+        "font.bold-style" => c.font.styles[1] = s.text()?,
+        "font.italic-style" => c.font.styles[2] = s.text()?,
+        "font.bold-italic-style" => c.font.styles[3] = s.text()?,
+        "font.size" => c.font.size = s.number()?,
+        "font.adjust-line-height" => c.font.adjust_line_height = s.whole(-10000, 10000)?.to_i32(),
+        "font.adjust-column-width" => c.font.adjust_column_width = s.whole(-10000, 10000)?.to_i32(),
+        "window.padding" => c.window.padding = s.number()?,
+        "window.margin" => c.window.margin = s.number()?,
+        "window.border-width" => c.window.border_width = s.number()?,
+        "window.opacity" => c.window.opacity = s.number()?,
+        "window.width" => c.window.width = s.count()?.to_u32(),
+        "window.height" => c.window.height = s.count()?.to_u32(),
+        "window.background-image" => c.window.background_image = s.text()?,
+        "cursor.shape" => {
+            c.cursor.shape = match s.text()? {
+                "block" => .Block,
+                "beam" => .Beam,
+                "underline" => .Underline,
+                _ => fail s.wrong("block, beam or underline"),
+            }
+        }
+        "cursor.blink-interval" => c.cursor.blink_interval = s.number()?,
+        "cursor.stop-blinking-after" => c.cursor.stop_blinking_after = s.number()?,
+        "cursor.blink-ease" => c.cursor.blink_ease = s.flag()?,
+        "cursor.trail" => c.cursor.trail = s.count()?.to_u32(),
+        "cursor.trail-decay" => {
+            let two = s.items()?
+            if two.len() != 2 { fail s.wrong("two numbers") }
+            c.cursor.decay_fast = two[0].number()?
+            c.cursor.decay_slow = two[1].number()?
+        }
+        "cursor.trail-start-threshold" => c.cursor.trail_start_threshold = s.number()?,
+        "mouse.copy-on-select" => c.mouse.copy_on_select = s.flag()?,
+        "mouse.wheel-scroll-multiplier" => c.mouse.wheel_scroll_multiplier = s.number()?,
+        "mouse.touch-scroll-multiplier" => c.mouse.touch_scroll_multiplier = s.number()?,
+        "mouse.shift-overrides-grab" => c.mouse.shift_overrides_grab = s.flag()?,
+        "mouse.focus-follows-mouse" => c.mouse.focus_follows_mouse = s.flag()?,
+        "links.detect-urls" => c.detect_urls = s.flag()?,
+        "links.open-command" => c.open_command = s.texts()?,
+        "bell.command" => c.bell_command = s.texts()?,
+        "scrollbar.mode" => {
+            c.scrollbar.mode = match s.text()? {
+                "scrolled" => .Scrolled,
+                "always" => .Always,
+                "never" => .Never,
+                _ => fail s.wrong("scrolled, always or never"),
+            }
+        }
+        "scrollbar.width" => c.scrollbar.width = s.number()?,
+        "scrollbar.min-handle-height" => c.scrollbar.min_handle_height = s.number()?,
+        "scrollbar.opacity" => c.scrollbar.opacity = s.number()?,
+        "tab-bar.edge" => {
+            c.tab_bar.bottom = match s.text()? {
+                "top" => false,
+                "bottom" => true,
+                _ => fail s.wrong("top or bottom"),
+            }
+        }
+        "tab-bar.powerline-style" => {
+            c.tab_bar.slanted = match s.text()? {
+                "angled" => false,
+                "slanted" => true,
+                _ => fail s.wrong("angled or slanted"),
+            }
+        }
+        "tab-bar.min-tabs" => c.tab_bar.min_tabs = s.count()?,
+        "tab-bar.bell-symbol" => c.tab_bar.bell_symbol = s.text()?,
+        "tab-bar.activity-symbol" => c.tab_bar.activity_symbol = s.text()?,
+        _ => if table == "colors" { c.set_color(s, key)? } else { fail s.unknown() },
+    }
+}
+
+const TABLES: [str; 11] = [
+    "font", "window", "cursor", "mouse", "colors", "colors.palette", "links", "bell", "scrollbar", "tab-bar", "keys",
+]
+
+/// Applies a table of settings; `table` is its own name, empty for the top.
+pub fn Config.apply(mut c: Config, table: str, entries: Vec<toml.Entry>) fails { BadSetting } {
+    for e in entries {
+        let name = if table.is_empty() { e.key.clone() } else { "$table.${e.key}" }
+        let known = false
+        for t in TABLES {
+            if name == t && table != "keys" { known = true }
+        }
+        if known {
+            let .Table { entries: inner } = e.value else { fail BadSetting { message: "$name: expected a table" } }
+            c.apply(name, inner)?
+        } else {
+            c.set(table, e.key, Setting { name, value: e.value.clone() })?
+        }
+    }
+}
+
+/// Applies one `-o key=value`. Bare words are strings; anything else is parsed as TOML.
+pub fn Config.override(mut c: Config, o: str) fails { BadSetting } {
+    let at = o.find("=") catch { _ => fail BadSetting { message: "-o $o: expected key=value" } }
+    let key = o[..at].trim()
+    let raw = o[at + 1..].trim()
+    let value: toml.Value = .Str { v: raw.clone() }
+    let parsed = toml.parse("v = $raw") catch { _ => .Table { entries: [] } }
+    if parsed.get("v") is .Some(v) { value = v.clone() }
+    let table = ""
+    for t in TABLES {
+        if key.starts_with("$t.") && t.len() > table.len() { table = t.clone() }
+    }
+    let last = if table.is_empty() { key.clone() } else { key[table.len() + 1..].clone() }
+    if last.is_empty() { fail BadSetting { message: "-o $o: empty key" } }
+    c.apply(table, [toml.Entry { key: last, value }]) catch { BadSetting { message } => fail BadSetting { message: "-o $message" } }
+}
+
+priv fn append(mut to: str, line: str) {
+    if !to.is_empty() { to.push("\n") }
+    to.push(line)
+}
+
+/// The defaults with `overrides`, and what is wrong with those.
+priv fn defaults_with(overrides: [str], mut error: str) -> Config {
+    let c = Config.new()
+    for o in overrides {
+        c.override(o) catch { BadSetting { message } => append(mut error, message) }
+    }
+    c
+}
+
+/// Reads settings from TOML text and applies `overrides`. After an error, `error` says what, and
+/// the result is the defaults with the overrides.
+pub fn parse_config(text: str, path: str, overrides: [str], mut error: str) -> Config {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => {
+            error = "$path:$line:$col: $msg"
+            return defaults_with(overrides, mut error)
+        }
+    }
+    let c = Config.new()
+    if doc is .Table { entries } {
+        c.apply("", entries) catch {
+            BadSetting { message } => {
+                error = "$path: $message"
+                return defaults_with(overrides, mut error)
+            }
+        }
+    }
+    for o in overrides {
+        c.override(o) catch { BadSetting { message } => append(mut error, message) }
+    }
+    c
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if base.is_empty() { base = std.path.join(std.sys.Env.var("HOME") ?? ".", ".config") }
+    std.path.join(base, "terminal/config.toml")
+}
+
+/// Loads `file`, or the usual one when that is empty (which may be missing).
+pub fn load_config(file: str, overrides: [str], mut error: str) -> Config needs { std.sys.Env, std.sys.Fs } {
+    let path = if file.is_empty() { config_path() } else { file.clone() }
+    if file.is_empty() && !(std.sys.Fs.exists(path) catch { _ => false }) { return defaults_with(overrides, mut error) }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => {
+            error = "$path: cannot read it"
+            return defaults_with(overrides, mut error)
+        }
+    }
+    parse_config(text, path, overrides, mut error)
+}

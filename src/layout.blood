@@ -1,0 +1,520 @@
+/// How a tab's windows share its area: kitty's splits, vertical, horizontal, grid and stack
+/// layouts.
+namespace terminal
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// The two halves of `r`; `bias` is the first one's share.
+priv fn Rect.split(r: Rect, side: bool, bias: f32) -> (Rect, Rect) {
+    if side {
+        let w = std.f32.round(r.w * bias)
+        (Rect { w, ..r }, Rect { x: r.x + w, w: r.w - w, ..r })
+    } else {
+        let h = std.f32.round(r.h * bias)
+        (Rect { h, ..r }, Rect { y: r.y + h, h: r.h - h, ..r })
+    }
+}
+
+pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+pub fn Rect.inset(r: Rect, d: f32) -> Rect {
+    Rect { x: r.x + d, y: r.y + d, w: fmax(r.w - 2.0 * d, 0.0), h: fmax(r.h - 2.0 * d, 0.0) }
+}
+
+pub fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn fclamp(x: f32, lo: f32, hi: f32) -> f32 { fmin(fmax(x, lo), hi) }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Splits, Vertical, Horizontal, Grid, Stack }
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Left, Right, Up, Down }
+
+@derive(Copy, Eq, Show)
+pub enum Resize { Narrower, Wider, Taller, Shorter, Reset }
+
+/// One window, or a split into the nodes `a` and `b`.
+@derive(Copy)
+struct Node {
+    leaf: bool
+    id: u32 = 0
+    /// The halves are side by side.
+    side: bool = false
+    /// The first half's share.
+    bias: f32 = 0.5
+    a: u64 = 0
+    b: u64 = 0
+}
+
+pub struct Layout {
+    pub kind: Kind
+    /// The windows' arrangement in the splits layout, its root first; its order is the window
+    /// order in every layout.
+    priv nodes: Vec<Node>
+    /// Relative sizes of windows in the vertical and horizontal layouts, and in a grid column.
+    priv weights: Map<u32, f32>
+    /// Relative widths of grid columns.
+    priv columns: Vec<f32>
+}
+
+/// kitty's grid for `n` windows.
+struct Grid {
+    columns: u64
+    rows: u64
+    /// Windows in the odd column, and which column that is.
+    odd_rows: u64
+    odd_column: u64
+}
+
+priv fn grid_size(n: u64) -> Grid {
+    let columns: u64 = if n == 1 { 1 } else if n <= 5 { 2 } else { 3 }
+    if n > 5 {
+        while columns * columns < n { columns += 1 }
+    }
+    let rows = n / columns
+    let odd_rows = n - rows * (columns - 1)
+    Grid { columns, rows, odd_rows, odd_column: if odd_rows < rows { 0 } else { columns - 1 } }
+}
+
+priv fn sum(xs: [f32]) -> f32 {
+    let t: f32 = 0.0
+    for x in xs { t += x }
+    t
+}
+
+/// Splits `len` pixels from `start` by `weights`, in whole pixels: where each part starts, and its
+/// size.
+priv fn shares(start: f32, len: f32, weights: [f32]) -> Vec<(f32, f32)> {
+    let total = fmax(sum(weights), 0.000001)
+    let acc: f32 = 0.0
+    let out: Vec<(f32, f32)> = []
+    for w in weights {
+        let a = std.f32.round(start + len * acc / total)
+        acc += w
+        out.push((a, std.f32.round(start + len * acc / total) - a))
+    }
+    out
+}
+
+/// The weight that gives entry `i` `px` more of `extent`.
+priv fn regrow(weights: [f32], i: u64, px: f32, extent: f32) -> Option<f32> {
+    if weights.len() < 2 { return .None }
+    let total = sum(weights)
+    let share = fclamp(weights[i] / total + px / fmax(extent, 1.0), 0.05, 0.95)
+    .Some(share * (total - weights[i]) / (1.0 - share))
+}
+
+priv fn index_of(ids: [u32], id: u32) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum Grow { NotHere, Pending, Done }
+
+pub fn Layout.new(kind: Kind) -> Layout { Layout { kind, nodes: [], weights: Map.new(), columns: [] } }
+
+priv fn Layout.collect(l: Layout, at: u64, mut out: Vec<u32>) {
+    let n = l.nodes[at]
+    if n.leaf {
+        out.push(n.id)
+    } else {
+        l.collect(n.a, mut out)
+        l.collect(n.b, mut out)
+    }
+}
+
+/// Window ids in order.
+pub fn Layout.ids(l: Layout) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !l.nodes.is_empty() { l.collect(0, mut out) }
+    out
+}
+
+priv fn Layout.leaf(l: Layout, id: u32) -> Option<u64> {
+    for i in 0..l.nodes.len() {
+        if l.nodes[i].leaf && l.nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds window `id` after `next_to` (splitting it, side by side or one above the other), or at the
+/// end.
+pub fn Layout.insert(mut l: Layout, id: u32, next_to: Option<u32>, side: bool) {
+    if l.nodes.is_empty() {
+        l.nodes.push(Node { leaf: true, id })
+        return
+    }
+    let at: u64 = 0
+    if next_to is .Some(other) { at = l.leaf(other) ?? 0 }
+    let old = l.nodes[at]
+    let a = l.nodes.len()
+    l.nodes.push(old)
+    l.nodes.push(Node { leaf: true, id })
+    l.nodes[at] = Node { leaf: false, side, a, b: a + 1 }
+}
+
+/// Copies the tree under `at` without window `id`, into `out`; where its root went.
+priv fn Layout.without(l: Layout, at: u64, id: u32, mut out: Vec<Node>) -> Option<u64> {
+    let n = l.nodes[at]
+    if n.leaf {
+        if n.id == id { return .None }
+        out.push(n)
+        return .Some(out.len() - 1)
+    }
+    let place = out.len()
+    out.push(n)
+    let a = l.without(n.a, id, mut out)
+    let b = l.without(n.b, id, mut out)
+    if a is .Some(i) {
+        if b is .Some(j) {
+            out[place] = Node { a: i, b: j, ..n }
+            return .Some(place)
+        }
+        return .Some(i)
+    }
+    b
+}
+
+pub fn Layout.remove(mut l: Layout, id: u32) {
+    let _ = l.weights.remove(id)
+    if l.nodes.is_empty() { return }
+    let out: Vec<Node> = []
+    let root = l.without(0, id, mut out)
+    if root is .Some(r) {
+        // The root has to come first.
+        if r != 0 {
+            let top = out[r]
+            let first = out[0]
+            out[r] = first
+            out[0] = top
+            for i in 0..out.len() {
+                let n = out[i]
+                if !n.leaf {
+                    let a = if n.a == r { 0 } else if n.a == 0 { r } else { n.a }
+                    let b = if n.b == r { 0 } else if n.b == 0 { r } else { n.b }
+                    out[i] = Node { a, b, ..n }
+                }
+            }
+        }
+        l.nodes = out
+    } else {
+        l.nodes.clear()
+    }
+}
+
+pub fn Layout.swap(mut l: Layout, a: u32, b: u32) {
+    for i in 0..l.nodes.len() {
+        let n = l.nodes[i]
+        if n.leaf && (n.id == a || n.id == b) { l.nodes[i] = Node { id: if n.id == a { b } else { a }, ..n } }
+    }
+    let wa = l.weights.remove(a)
+    let wb = l.weights.remove(b)
+    if wa is .Some(w) { l.weights.insert(b, w) }
+    if wb is .Some(w) { l.weights.insert(a, w) }
+}
+
+/// Puts window `new` where `old` is.
+pub fn Layout.replace(mut l: Layout, old: u32, new: u32) {
+    if l.leaf(old) is .Some(i) { l.nodes[i] = Node { id: new, ..l.nodes[i] } }
+    if l.weights.remove(old) is .Some(w) { l.weights.insert(new, w) }
+}
+
+priv fn Layout.weights_of(l: Layout, ids: [u32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for id in ids { out.push(l.weights.lookup(id) ?? 1.0) }
+    out
+}
+
+priv fn Layout.column_weights(l: Layout, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { out.push(if i < l.columns.len() { l.columns[i] } else { 1.0 }) }
+    out
+}
+
+priv fn Layout.tree_rects(l: Layout, at: u64, r: Rect, mut out: Vec<(u32, Rect)>) {
+    let n = l.nodes[at]
+    if n.leaf {
+        out.push((n.id, r))
+    } else {
+        let (ra, rb) = r.split(n.side, n.bias)
+        l.tree_rects(n.a, ra, mut out)
+        l.tree_rects(n.b, rb, mut out)
+    }
+}
+
+/// A grid column: its windows and horizontal extent.
+struct Column {
+    ids: Vec<u32>
+    x: f32
+    w: f32
+}
+
+priv fn Layout.grid_columns(l: Layout, ids: [u32], area: Rect) -> Vec<Column> {
+    let g = grid_size(ids.len())
+    let across = shares(area.x, area.w, l.column_weights(g.columns))
+    let out: Vec<Column> = []
+    let next: u64 = 0
+    for c in 0..g.columns {
+        let n = if c == g.odd_column { g.odd_rows } else { g.rows }
+        let mine: Vec<u32> = []
+        for i in next..std.num.min(next + n, ids.len()) { mine.push(ids[i]) }
+        next += n
+        out.push(Column { ids: mine, x: across[c].0, w: across[c].1 })
+    }
+    out
+}
+
+/// Where the visible windows go in `area`.
+pub fn Layout.rects(l: Layout, area: Rect, active: u32) -> Vec<(u32, Rect)> {
+    let ids = l.ids()
+    let out: Vec<(u32, Rect)> = []
+    if ids.is_empty() { return out }
+    match l.kind {
+        .Stack => out.push((if ids.contains(active) { active } else { ids[0] }, area)),
+        .Splits => l.tree_rects(0, area, mut out),
+        .Vertical => {
+            let s = shares(area.y, area.h, l.weights_of(ids))
+            for i in 0..ids.len() { out.push((ids[i], Rect { y: s[i].0, h: s[i].1, ..area })) }
+        }
+        .Horizontal => {
+            let s = shares(area.x, area.w, l.weights_of(ids))
+            for i in 0..ids.len() { out.push((ids[i], Rect { x: s[i].0, w: s[i].1, ..area })) }
+        }
+        .Grid => {
+            for c in l.grid_columns(ids, area) {
+                let s = shares(area.y, area.h, l.weights_of(c.ids))
+                for i in 0..c.ids.len() { out.push((c.ids[i], Rect { x: c.x, y: s[i].0, w: c.w, h: s[i].1 })) }
+            }
+        }
+    }
+    out
+}
+
+/// Grows window `id` by `px` along one axis by moving the nearest divider across that axis.
+priv fn Layout.grow(mut l: Layout, at: u64, r: Rect, id: u32, side_axis: bool, px: f32) -> Grow {
+    let n = l.nodes[at]
+    if n.leaf { return if n.id == id { .Pending } else { .NotHere } }
+    let (ra, rb) = r.split(n.side, n.bias)
+    let in_a = true
+    let res = l.grow(n.a, ra, id, side_axis, px)
+    if res is .NotHere {
+        res = l.grow(n.b, rb, id, side_axis, px)
+        in_a = false
+    }
+    if res is .Pending && n.side == side_axis {
+        let d = px / fmax(if n.side { r.w } else { r.h }, 1.0)
+        l.nodes[at] = Node { bias: fclamp(n.bias + if in_a { d } else { -d }, 0.1, 0.9), ..n }
+        return .Done
+    }
+    res
+}
+
+/// Resizes window `id` by `px` device pixels in `area`. False if this layout can't.
+pub fn Layout.resize(mut l: Layout, id: u32, how: Resize, by: f32, area: Rect) -> bool {
+    if how is .Reset {
+        for i in 0..l.nodes.len() { l.nodes[i] = Node { bias: 0.5, ..l.nodes[i] } }
+        l.weights = Map.new()
+        l.columns.clear()
+        return true
+    }
+    let side_axis = how is .Wider || how is .Narrower
+    let px = if how is .Wider || how is .Taller { by } else { -by }
+    let ids = l.ids()
+    let .Some(i) = index_of(ids, id) else { return false }
+    match l.kind {
+        .Stack => false,
+        .Splits => l.grow(0, area, id, side_axis, px) is .Done,
+        .Vertical | .Horizontal => {
+            if side_axis != (l.kind is .Horizontal) { return false }
+            let .Some(w) = regrow(l.weights_of(ids), i, px, if side_axis { area.w } else { area.h }) else { return false }
+            l.weights.insert(id, w)
+            true
+        }
+        .Grid => {
+            let cols = l.grid_columns(ids, area)
+            for c in 0..cols.len() {
+                let .Some(j) = index_of(cols[c].ids, id) else { continue }
+                if side_axis {
+                    let widths = l.column_weights(cols.len())
+                    let .Some(w) = regrow(widths, c, px, area.w) else { return false }
+                    widths[c] = w
+                    l.columns = widths
+                } else {
+                    let .Some(w) = regrow(l.weights_of(cols[c].ids), j, px, area.h) else { return false }
+                    l.weights.insert(id, w)
+                }
+                return true
+            }
+            false
+        }
+    }
+}
+
+/// Which boundary a divider is.
+@derive(Copy, Eq)
+pub enum Handle {
+    /// The split at this node.
+    Split(u64),
+    /// Between windows `i` and `i + 1` of the vertical or horizontal layout.
+    List(u64),
+    /// Between grid columns `c` and `c + 1`.
+    Column(u64),
+    /// Between windows `i` and `i + 1` of grid column `c`.
+    Row(u64, u64),
+}
+
+/// A boundary between windows that can be dragged.
+@derive(Copy)
+pub struct Divider {
+    /// The line is vertical (dragged sideways).
+    pub vertical: bool
+    /// Where the line is across its axis, and where it runs along it.
+    pub pos: f32
+    pub from: f32
+    pub to: f32
+    pub handle: Handle
+}
+
+priv fn Layout.tree_dividers(l: Layout, at: u64, r: Rect, mut out: Vec<Divider>) {
+    let n = l.nodes[at]
+    if n.leaf { return }
+    let (ra, rb) = r.split(n.side, n.bias)
+    out.push(if n.side {
+        Divider { vertical: true, pos: rb.x, from: r.y, to: r.y + r.h, handle: .Split(at) }
+    } else {
+        Divider { vertical: false, pos: rb.y, from: r.x, to: r.x + r.w, handle: .Split(at) }
+    })
+    l.tree_dividers(n.a, ra, mut out)
+    l.tree_dividers(n.b, rb, mut out)
+}
+
+/// The boundaries between windows in `area`.
+pub fn Layout.dividers(l: Layout, area: Rect) -> Vec<Divider> {
+    let ids = l.ids()
+    let out: Vec<Divider> = []
+    if ids.len() < 2 { return out }
+    match l.kind {
+        .Stack => {}
+        .Splits => l.tree_dividers(0, area, mut out),
+        .Vertical => {
+            let s = shares(area.y, area.h, l.weights_of(ids))
+            for i in 1..ids.len() {
+                out.push(Divider { vertical: false, pos: s[i].0, from: area.x, to: area.x + area.w, handle: .List(i - 1) })
+            }
+        }
+        .Horizontal => {
+            let s = shares(area.x, area.w, l.weights_of(ids))
+            for i in 1..ids.len() {
+                out.push(Divider { vertical: true, pos: s[i].0, from: area.y, to: area.y + area.h, handle: .List(i - 1) })
+            }
+        }
+        .Grid => {
+            let cols = l.grid_columns(ids, area)
+            for c in 0..cols.len() {
+                let (x, w) = (cols[c].x, cols[c].w)
+                if c > 0 {
+                    out.push(Divider { vertical: true, pos: x, from: area.y, to: area.y + area.h, handle: .Column(c - 1) })
+                }
+                let s = shares(area.y, area.h, l.weights_of(cols[c].ids))
+                for i in 1..s.len() {
+                    out.push(Divider { vertical: false, pos: s[i].0, from: x, to: x + w, handle: .Row(c, i - 1) })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Moves the boundary between entries `i` and `i + 1` to `pos`, keeping their combined weight.
+priv fn drag_pair(mut weights: Vec<f32>, sizes: [(f32, f32)], i: u64, pos: f32) {
+    if i + 1 >= sizes.len() { return }
+    let pair = sizes[i].1 + sizes[i + 1].1
+    let low = fmax(pair * 0.05, 1.0)
+    let first = fclamp(pos - sizes[i].0, low, fmax(pair - low, low))
+    let both = weights[i] + weights[i + 1]
+    weights[i] = both * first / pair
+    weights[i + 1] = both - weights[i]
+}
+
+/// The area of the split at `node`.
+priv fn Layout.split_area(l: Layout, at: u64, r: Rect, node: u64) -> Option<Rect> {
+    if at == node { return .Some(r) }
+    let n = l.nodes[at]
+    if n.leaf { return .None }
+    let (ra, rb) = r.split(n.side, n.bias)
+    if l.split_area(n.a, ra, node) is .Some(found) { return .Some(found) }
+    l.split_area(n.b, rb, node)
+}
+
+/// Moves a divider to `pos` (device pixels across its axis).
+pub fn Layout.drag(mut l: Layout, handle: Handle, pos: f32, area: Rect) {
+    let ids = l.ids()
+    if ids.is_empty() { return }
+    match handle {
+        .Split(node) => {
+            if node >= l.nodes.len() { return }
+            let .Some(r) = l.split_area(0, area, node) else { return }
+            let n = l.nodes[node]
+            if n.leaf { return }
+            let bias = if n.side { (pos - r.x) / fmax(r.w, 1.0) } else { (pos - r.y) / fmax(r.h, 1.0) }
+            l.nodes[node] = Node { bias: fclamp(bias, 0.1, 0.9), ..n }
+        }
+        .List(i) => {
+            let ws = l.weights_of(ids)
+            let sizes = if l.kind is .Horizontal { shares(area.x, area.w, ws) } else { shares(area.y, area.h, ws) }
+            drag_pair(mut ws, sizes, i, pos)
+            for k in 0..ids.len() { l.weights.insert(ids[k], ws[k]) }
+        }
+        .Column(c) => {
+            let ws = l.column_weights(grid_size(ids.len()).columns)
+            let sizes = shares(area.x, area.w, ws)
+            drag_pair(mut ws, sizes, c, pos)
+            l.columns = ws
+        }
+        .Row(c, i) => {
+            let cols = l.grid_columns(ids, area)
+            if c >= cols.len() { return }
+            let ws = l.weights_of(cols[c].ids)
+            let sizes = shares(area.y, area.h, ws)
+            drag_pair(mut ws, sizes, i, pos)
+            for k in 0..ws.len() { l.weights.insert(cols[c].ids[k], ws[k]) }
+        }
+    }
+}
+
+priv fn overlap(a: f32, alen: f32, b: f32, blen: f32) -> f32 { fmin(a + alen, b + blen) - fmax(a, b) }
+
+/// The window next to `id` in direction `dir`: the nearest one, then the one sharing the longest
+/// edge.
+pub fn neighbor(rects: [(u32, Rect)], id: u32, dir: Dir) -> Option<u32> {
+    let from: Option<Rect> = .None
+    for e in rects {
+        if e.0 == id { from = .Some(e.1) }
+    }
+    let .Some(r) = from else { return .None }
+    let best: Option<(u32, f32, f32)> = .None
+    for e in rects {
+        if e.0 == id { continue }
+        let o = e.1
+        let (gap, shared) = match dir {
+            .Left => (r.x - (o.x + o.w), overlap(r.y, r.h, o.y, o.h)),
+            .Right => (o.x - (r.x + r.w), overlap(r.y, r.h, o.y, o.h)),
+            .Up => (r.y - (o.y + o.h), overlap(r.x, r.w, o.x, o.w)),
+            .Down => (o.y - (r.y + r.h), overlap(r.x, r.w, o.x, o.w)),
+        }
+        if gap < -1.0 || shared <= 0.0 { continue }
+        let better = if best is .Some(b) { gap < b.1 || (gap == b.1 && shared > b.2) } else { true }
+        if better { best = .Some((e.0, gap, shared)) }
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}

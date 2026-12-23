@@ -1,0 +1,93 @@
+namespace terminal
+
+const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }
+
+priv fn r4(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+
+priv fn three(kind: Kind) -> Layout {
+    let l = Layout.new(kind)
+    l.insert(1, .None, true)
+    l.insert(2, .Some(1), true)
+    l.insert(3, .Some(2), false)
+    l
+}
+
+test "splits" {
+    let l = three(.Splits)
+    assert l.ids() == [1, 2, 3]
+    let rs = l.rects(AREA, 1)
+    assert rs == [(1, r4(0.0, 0.0, 400.0, 600.0)), (2, r4(400.0, 0.0, 400.0, 300.0)), (3, r4(400.0, 300.0, 400.0, 300.0))]
+    assert neighbor(rs, 3, .Left) == .Some(1)
+    assert neighbor(rs, 3, .Up) == .Some(2)
+    assert neighbor(rs, 1, .Right) == .Some(2)
+    assert neighbor(rs, 1, .Left) is .None
+    // Window 3 gets taller by moving the divider it shares with 2.
+    assert l.resize(3, .Taller, 60.0, AREA)
+    assert l.rects(AREA, 1)[2].1 == r4(400.0, 240.0, 400.0, 360.0)
+    // Window 1 gets wider by moving the root divider.
+    assert l.resize(1, .Wider, 80.0, AREA)
+    assert l.rects(AREA, 1)[0].1 == r4(0.0, 0.0, 480.0, 600.0)
+    l.swap(1, 3)
+    assert l.ids() == [3, 2, 1]
+    l.remove(2)
+    assert l.ids() == [3, 1]
+    assert l.rects(AREA, 1)[1].1 == r4(480.0, 0.0, 320.0, 600.0)
+    assert l.resize(1, .Reset, 0.0, AREA)
+    assert l.rects(AREA, 1)[1].1 == r4(400.0, 0.0, 400.0, 600.0)
+}
+
+test "removing the root's first window" {
+    let l = three(.Splits)
+    l.remove(1)
+    assert l.ids() == [2, 3]
+    assert l.rects(AREA, 2)[1].1 == r4(0.0, 300.0, 800.0, 300.0)
+    l.insert(4, .Some(3), true)
+    l.remove(2)
+    assert l.ids() == [3, 4]
+    l.remove(3)
+    l.remove(4)
+    assert l.ids().is_empty()
+}
+
+test "vertical and stack" {
+    let l = three(.Vertical)
+    assert l.rects(AREA, 2)[1].1 == r4(0.0, 200.0, 800.0, 200.0)
+    assert !l.resize(2, .Wider, 10.0, AREA)
+    assert l.resize(2, .Taller, 100.0, AREA)
+    let rs = l.rects(AREA, 2)
+    assert rs[1].1.h == 300.0
+    assert rs[0].1.h + rs[2].1.h == 300.0
+    l.kind = .Stack
+    assert l.rects(AREA, 2) == [(2, AREA)]
+}
+
+test "grid" {
+    let a = grid_size(3)
+    assert a.columns == 2 && a.rows == 1 && a.odd_rows == 2 && a.odd_column == 1
+    let b = grid_size(7)
+    assert b.columns == 3 && b.rows == 2 && b.odd_rows == 3 && b.odd_column == 2
+    let l = three(.Grid)
+    let rs = l.rects(AREA, 1)
+    assert rs == [(1, r4(0.0, 0.0, 400.0, 600.0)), (2, r4(400.0, 0.0, 400.0, 300.0)), (3, r4(400.0, 300.0, 400.0, 300.0))]
+    assert l.resize(1, .Wider, 80.0, AREA)
+    assert l.rects(AREA, 1)[0].1.w == 480.0
+}
+
+test "dragging dividers" {
+    let l = three(.Splits)
+    let d = l.dividers(AREA)
+    assert d.len() == 2
+    assert d[0].vertical && d[0].pos == 400.0
+    assert !d[1].vertical && d[1].pos == 300.0 && d[1].from == 400.0
+    l.drag(d[0].handle, 500.0, AREA)
+    l.drag(d[1].handle, 150.0, AREA)
+    assert l.rects(AREA, 1)[1].1 == r4(500.0, 0.0, 300.0, 150.0)
+    l.replace(2, 9)
+    assert l.ids() == [1, 9, 3]
+    let v = three(.Vertical)
+    let e = v.dividers(AREA)
+    assert e[0].pos == 200.0 && e[1].pos == 400.0
+    v.drag(e[1].handle, 500.0, AREA)
+    let rs = v.rects(AREA, 1)
+    assert rs[0].1.h == 200.0 && rs[1].1.h == 300.0 && rs[2].1.h == 100.0
+}

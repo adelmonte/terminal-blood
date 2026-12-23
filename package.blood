@@ -2,5 +2,5 @@ Package {
     name: "terminal"
     entry: "replay.main"
     src: "src"
-    deps: [Dep { name: "vt", source: .Blood, caps: [.Env] }]
+    deps: [Dep { name: "vt", source: .Blood, caps: [.Env] }, Dep { name: "toml", source: .Blood }]
 }

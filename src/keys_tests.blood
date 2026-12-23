@@ -1,0 +1,84 @@
+namespace terminal
+
+priv fn mods3(ctrl: bool, shift: bool, alt: bool) -> Mods { Mods { ctrl, shift, alt } }
+
+test "legacy keys" {
+    assert encode_legacy(XK_UP, "", Mods {}, false) == "\x1b[A"
+    assert encode_legacy(XK_UP, "", Mods {}, true) == "\x1bOA"
+    assert encode_legacy(0xff51, "", mods3(true, false, false), true) == "\x1b[1;5D"
+    assert encode_legacy(0xffff, "", mods3(false, true, false), false) == "\x1b[3;2~"
+    assert encode_legacy('a', "a", mods3(false, false, true), false) == "\x1ba"
+    assert encode_legacy('c', "\x03", mods3(true, false, false), false) == "\x03"
+    assert encode_legacy(XK_BACKSPACE, "", Mods {}, false) == "\x7f"
+    assert encode_legacy(0xffc5, "", Mods {}, false) == "\x1b[19~"
+    assert encode_legacy(0xffc9, "", Mods {}, false) == "\x1b[24~"
+}
+
+priv fn kitty(code: u32, text: str, mods: Mods, kind: KeyKind, flags: u32) -> str {
+    let sym = Sym.plain(code)
+    let base: Option<Sym> = if sym.ch == 0 { .None } else { .Some(Sym.plain(sym.lower)) }
+    encode_kitty(KeyInput { sym, base, us: base, text: text.clone(), mods, kind }, flags, false)
+}
+
+test "kitty disambiguate" {
+    let none = Mods {}
+    let shift = mods3(false, true, false)
+    let ctrl = mods3(true, false, false)
+    assert kitty('a', "a", none, .Press, 1) == "a"
+    assert kitty('A', "A", shift, .Press, 1) == "A"
+    assert kitty('c', "\x03", ctrl, .Press, 1) == "\x1b[99;5u"
+    assert kitty('a', "a", mods3(false, false, true), .Press, 1) == "\x1b[97;3u"
+    assert kitty(XK_ESCAPE, "\x1b", none, .Press, 1) == "\x1b[27u"
+    assert kitty(XK_RETURN, "\r", none, .Press, 1) == "\r"
+    assert kitty(XK_RETURN, "\r", shift, .Press, 1) == "\x1b[13;2u"
+    assert kitty(XK_UP, "", none, .Press, 1) == "\x1b[A"
+    assert kitty(XK_UP, "", ctrl, .Press, 1) == "\x1b[1;5A"
+    assert kitty(0xffc2, "", none, .Press, 1) == "\x1b[15~"
+    assert kitty(0xffe1, "", none, .Press, 1) == ""
+    assert kitty('a', "a", none, .Release, 1) == ""
+    assert kitty('a', "", none, .Release, 3) == "\x1b[97;1:3u"
+    assert kitty('a', "a", none, .Repeat, 3) == "a"
+    assert kitty(XK_RETURN, "", none, .Release, 3) == ""
+}
+
+test "kitty events and all keys" {
+    let none = Mods {}
+    assert kitty('a', "a", none, .Press, 8) == "\x1b[97u"
+    assert kitty('a', "", none, .Release, 10) == "\x1b[97;1:3u"
+    assert kitty('a', "a", none, .Repeat, 11) == "\x1b[97;1:2u"
+    assert kitty(XK_RETURN, "\r", none, .Press, 8) == "\x1b[13u"
+    assert kitty(0xffe1, "", none, .Press, 8) == "\x1b[57441;2u"
+    assert kitty('A', "A", mods3(false, true, false), .Press, 28) == "\x1b[97:65;2;65u"
+    assert kitty('a', "a", none, .Press, 24) == "\x1b[97;;97u"
+    assert kitty(0xff51, "", none, .Release, 3) == "\x1b[1;1:3D"
+}
+
+test "bindings" {
+    let errors: Vec<str> = []
+    let b = Bindings.new([
+        ("ctrl+up", "scroll-page-up"), ("ctrl+shift+v", "none"), ("ctrl+shift+alt+backslash", "launch --location=vsplit"),
+        ("ctrl+shift+left", "neighboring_window left"), ("ctrl+home", "resize_window reset"),
+        ("f1", "launch --type=overlay --cwd=current bat -p x"),
+    ], mut errors)
+    assert errors.is_empty()
+    let cs = mods3(true, true, false)
+    assert b.lookup(Sym.plain('C'), .None, cs) == .Some(.Copy)
+    assert b.lookup(Sym.plain(XK_UP), .None, mods3(true, false, false)) == .Some(.ScrollPageUp)
+    assert b.lookup(Sym.plain('V'), .None, cs) is .None
+    assert b.lookup(Sym.plain('}'), .Some(Sym.plain(']')), cs) == .Some(.NextWindow)
+    assert b.lookup(Sym.plain('!'), .Some(Sym.plain('1')), cs) == .Some(.NthWindow(1))
+    assert b.lookup(Sym.plain(0xff51), .None, cs) == .Some(.NeighboringWindow(.Left))
+    assert b.lookup(Sym.plain(0xff50), .None, mods3(true, false, false)) == .Some(.ResizeWindow(.Reset, 1))
+    assert b.lookup(Sym.plain('|'), .Some(Sym.plain('\\')), mods3(true, true, true)) == .Some(.Launch(Launch { location: .Vsplit, command: [] }))
+    assert b.lookup(Sym.plain(0xffbe), .None, Mods {})
+        == .Some(.Launch(Launch { kind: .Overlay, cwd: true, command: ["bat", "-p", "x"] }))
+}
+
+test "bad bindings are reported" {
+    let errors: Vec<str> = []
+    let _ = Bindings.new([("ctrl+x", "launch --location=nowhere"), ("ctrl+y", "copy extra"), ("hyper+x", "copy")], mut errors)
+    assert errors.len() == 3
+    assert parse_action("resize-window wider 3") == .Some(.ResizeWindow(.Wider, 3))
+    assert parse_action("goto-tab 0") is .None
+    assert parse_action("tenth_window") == .Some(.NthWindow(10))
+}

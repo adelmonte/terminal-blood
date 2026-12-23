@@ -1,0 +1,698 @@
+/// Key encoding (legacy xterm style and the kitty keyboard protocol) and key bindings.
+namespace terminal
+
+/// Where a new window goes in its tab.
+@derive(Copy, Eq, Show)
+pub enum Location {
+    /// After the active window.
+    After,
+    /// Splits the active window along its longer side.
+    Split,
+    /// Side by side with the active window.
+    Vsplit,
+    /// Above and below the active window.
+    Hsplit,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LaunchKind {
+    Window,
+    Tab,
+    OsWindow,
+    /// Over the active window until it exits.
+    Overlay,
+}
+
+@derive(Eq, Show)
+pub struct Launch {
+    pub kind: LaunchKind = .Window
+    pub location: Location = .After
+    /// Start in the active window's directory, or run its ssh command again.
+    pub cwd: bool = false
+    /// The program; empty runs the shell.
+    pub command: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum Action {
+    Unbound,
+    Copy,
+    Paste,
+    ScrollLineUp,
+    ScrollLineDown,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollHome,
+    ScrollEnd,
+    IncreaseFontSize,
+    DecreaseFontSize,
+    ResetFontSize,
+    Launch(Launch),
+    CloseWindow,
+    NextWindow,
+    PreviousWindow,
+    NthWindow(u64),
+    NeighboringWindow(Dir),
+    MoveWindow(Dir),
+    MoveWindowForward,
+    MoveWindowBackward,
+    MoveWindowToTop,
+    /// Cells to grow or shrink by.
+    ResizeWindow(Resize, u64),
+    NextLayout,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    MoveTabForward,
+    MoveTabBackward,
+    GotoTab(u64),
+    SetTabTitle,
+    StartResizingWindow,
+}
+
+priv fn parse_dir(s: str) -> Option<Dir> {
+    match s {
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        "up" | "top" => .Some(.Up),
+        "down" | "bottom" => .Some(.Down),
+        _ => .None,
+    }
+}
+
+priv fn parse_resize(s: str) -> Option<Resize> {
+    match s {
+        "narrower" => .Some(.Narrower),
+        "wider" => .Some(.Wider),
+        "taller" => .Some(.Taller),
+        "shorter" => .Some(.Shorter),
+        "reset" => .Some(.Reset),
+        _ => .None,
+    }
+}
+
+/// 1 to 255.
+priv fn parse_count(s: str) -> Option<u64> {
+    let n = std.num.parse_u8(s) catch { _ => return .None }
+    if n == 0 { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace("\t", " ").split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn parse_launch(args: [str]) -> Option<Action> {
+    let l = Launch { command: [] }
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if !a.starts_with("--") {
+            for j in i..args.len() { l.command.push(args[j].clone()) }
+            break
+        }
+        match a {
+            "--type=window" => l.kind = .Window,
+            "--type=tab" => l.kind = .Tab,
+            "--type=os-window" => l.kind = .OsWindow,
+            "--type=overlay" => l.kind = .Overlay,
+            "--location=after" | "--location=default" | "--location=neighbor" => l.location = .After,
+            "--location=split" => l.location = .Split,
+            "--location=vsplit" => l.location = .Vsplit,
+            "--location=hsplit" => l.location = .Hsplit,
+            "--cwd=current" => l.cwd = true,
+            _ => return .None,
+        }
+    }
+    .Some(.Launch(l))
+}
+
+const ORDINALS: [str; 10] = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"]
+
+priv fn launch_of(kind: LaunchKind, cwd: bool) -> Action { .Launch(Launch { kind, cwd, command: [] }) }
+
+/// Parses "name arg...", with kitty's action names.
+pub fn parse_action(s: str) -> Option<Action> {
+    let args = words(s)
+    if args.is_empty() { return .None }
+    let name = args[0].replace("_", "-")
+    args = args.slice(1, args.len())
+    let n = args.len()
+    match name {
+        "launch" => return parse_launch(args),
+        "nth-window" if n == 1 => return if parse_count(args[0]) is .Some(k) { .Some(.NthWindow(k)) } else { .None },
+        "goto-tab" if n == 1 => return if parse_count(args[0]) is .Some(k) { .Some(.GotoTab(k)) } else { .None },
+        "neighboring-window" if n == 1 => {
+            return if parse_dir(args[0]) is .Some(d) { .Some(.NeighboringWindow(d)) } else { .None }
+        }
+        "move-window" if n == 1 => return if parse_dir(args[0]) is .Some(d) { .Some(.MoveWindow(d)) } else { .None },
+        "resize-window" if n == 1 || n == 2 => {
+            let .Some(how) = parse_resize(args[0]) else { return .None }
+            if n == 1 { return .Some(.ResizeWindow(how, 1)) }
+            return if parse_count(args[1]) is .Some(k) { .Some(.ResizeWindow(how, k)) } else { .None }
+        }
+        _ => {}
+    }
+    if n > 0 { return .None }
+    for i in 0..ORDINALS.len() {
+        if name == "${ORDINALS[i]}-window" { return .Some(.NthWindow(i + 1)) }
+    }
+    match name {
+        "none" => .Some(.Unbound),
+        "copy" | "copy-to-clipboard" => .Some(.Copy),
+        "paste" | "paste-from-clipboard" => .Some(.Paste),
+        "scroll-line-up" => .Some(.ScrollLineUp),
+        "scroll-line-down" => .Some(.ScrollLineDown),
+        "scroll-page-up" => .Some(.ScrollPageUp),
+        "scroll-page-down" => .Some(.ScrollPageDown),
+        "scroll-home" => .Some(.ScrollHome),
+        "scroll-end" => .Some(.ScrollEnd),
+        "increase-font-size" => .Some(.IncreaseFontSize),
+        "decrease-font-size" => .Some(.DecreaseFontSize),
+        "reset-font-size" => .Some(.ResetFontSize),
+        "new-window" => .Some(launch_of(.Window, false)),
+        "new-window-with-cwd" => .Some(launch_of(.Window, true)),
+        "new-tab" => .Some(launch_of(.Tab, false)),
+        "new-tab-with-cwd" => .Some(launch_of(.Tab, true)),
+        "new-os-window" => .Some(launch_of(.OsWindow, false)),
+        "new-os-window-with-cwd" => .Some(launch_of(.OsWindow, true)),
+        "close-window" => .Some(.CloseWindow),
+        "next-window" => .Some(.NextWindow),
+        "previous-window" => .Some(.PreviousWindow),
+        "move-window-forward" => .Some(.MoveWindowForward),
+        "move-window-backward" => .Some(.MoveWindowBackward),
+        "move-window-to-top" => .Some(.MoveWindowToTop),
+        "next-layout" => .Some(.NextLayout),
+        "close-tab" => .Some(.CloseTab),
+        "next-tab" => .Some(.NextTab),
+        "previous-tab" => .Some(.PreviousTab),
+        "move-tab-forward" => .Some(.MoveTabForward),
+        "move-tab-backward" => .Some(.MoveTabBackward),
+        "set-tab-title" => .Some(.SetTabTitle),
+        "start-resizing-window" => .Some(.StartResizingWindow),
+        _ => .None,
+    }
+}
+
+/// kitty's default shortcuts.
+const DEFAULT_KEYS: [(str, str); 44] = [
+    ("ctrl+shift+c", "copy"), ("ctrl+shift+v", "paste"), ("shift+insert", "paste"),
+    ("ctrl+shift+up", "scroll-line-up"), ("ctrl+shift+down", "scroll-line-down"),
+    ("shift+page_up", "scroll-page-up"), ("shift+page_down", "scroll-page-down"),
+    ("ctrl+shift+page_up", "scroll-page-up"), ("ctrl+shift+page_down", "scroll-page-down"),
+    ("ctrl+shift+home", "scroll-home"), ("ctrl+shift+end", "scroll-end"),
+    ("ctrl+shift+equal", "increase-font-size"), ("ctrl+shift+plus", "increase-font-size"),
+    ("ctrl+shift+minus", "decrease-font-size"), ("ctrl+shift+backspace", "reset-font-size"),
+    ("ctrl+shift+enter", "new-window"), ("ctrl+shift+n", "new-os-window"), ("ctrl+shift+w", "close-window"),
+    ("ctrl+shift+bracketright", "next-window"), ("ctrl+shift+bracketleft", "previous-window"),
+    ("ctrl+shift+f", "move-window-forward"), ("ctrl+shift+b", "move-window-backward"),
+    ("ctrl+shift+grave", "move-window-to-top"),
+    ("ctrl+shift+1", "nth-window 1"), ("ctrl+shift+2", "nth-window 2"), ("ctrl+shift+3", "nth-window 3"),
+    ("ctrl+shift+4", "nth-window 4"), ("ctrl+shift+5", "nth-window 5"), ("ctrl+shift+6", "nth-window 6"),
+    ("ctrl+shift+7", "nth-window 7"), ("ctrl+shift+8", "nth-window 8"), ("ctrl+shift+9", "nth-window 9"),
+    ("ctrl+shift+0", "nth-window 10"),
+    ("ctrl+shift+l", "next-layout"), ("ctrl+shift+t", "new-tab"), ("ctrl+shift+q", "close-tab"),
+    ("ctrl+shift+right", "next-tab"), ("ctrl+tab", "next-tab"), ("ctrl+shift+left", "previous-tab"),
+    ("ctrl+shift+tab", "previous-tab"), ("ctrl+shift+period", "move-tab-forward"),
+    ("ctrl+shift+comma", "move-tab-backward"), ("ctrl+shift+alt+t", "set-tab-title"),
+    ("ctrl+shift+r", "start-resizing-window"),
+]
+
+/// The modifiers in effect.
+@derive(Copy, Eq)
+pub struct Mods {
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub logo: bool = false
+    pub caps: bool = false
+    pub num: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+struct Combo {
+    ctrl: bool = false
+    shift: bool = false
+    alt: bool = false
+    logo: bool = false
+    key: u32 = 0
+}
+
+/// An X keysym, the character it types (0 if none) and that character's lowercase form.
+@derive(Copy, Eq)
+pub struct Sym {
+    pub code: u32
+    pub ch: u32 = 0
+    pub lower: u32 = 0
+}
+
+/// The keysym of a character.
+pub fn keysym_of(c: u32) -> u32 {
+    if (c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff) { c } else { 0x0100_0000 | c }
+}
+
+/// A keysym whose character is ASCII, or which has none.
+pub fn Sym.plain(code: u32) -> Sym {
+    if code < 0x20 || code > 0x7e { return Sym { code } }
+    Sym { code, ch: code, lower: if code >= 'A' && code <= 'Z' { code + 32 } else { code } }
+}
+
+/// The keysym bindings are written with (lowercase).
+priv fn Sym.fold(s: Sym) -> u32 { if s.ch != s.lower { keysym_of(s.lower) } else { s.code } }
+
+pub const XK_ISO_LEVEL3: u32 = 0xfe03
+priv const XK_ISO_LEVEL5: u32 = 0xfe11
+pub const XK_BACKTAB: u32 = 0xfe20
+pub const XK_BACKSPACE: u32 = 0xff08
+pub const XK_TAB: u32 = 0xff09
+pub const XK_RETURN: u32 = 0xff0d
+priv const XK_PAUSE: u32 = 0xff13
+priv const XK_SCROLL_LOCK: u32 = 0xff14
+pub const XK_ESCAPE: u32 = 0xff1b
+priv const XK_HOME: u32 = 0xff50
+priv const XK_LEFT: u32 = 0xff51
+pub const XK_UP: u32 = 0xff52
+priv const XK_RIGHT: u32 = 0xff53
+pub const XK_DOWN: u32 = 0xff54
+priv const XK_PAGE_UP: u32 = 0xff55
+priv const XK_PAGE_DOWN: u32 = 0xff56
+priv const XK_END: u32 = 0xff57
+priv const XK_PRINT: u32 = 0xff61
+priv const XK_INSERT: u32 = 0xff63
+priv const XK_MENU: u32 = 0xff67
+priv const XK_NUM_LOCK: u32 = 0xff7f
+priv const KP_SPACE: u32 = 0xff80
+pub const KP_ENTER: u32 = 0xff8d
+priv const KP_HOME: u32 = 0xff95
+priv const KP_LEFT: u32 = 0xff96
+priv const KP_UP: u32 = 0xff97
+priv const KP_RIGHT: u32 = 0xff98
+priv const KP_DOWN: u32 = 0xff99
+priv const KP_PAGE_UP: u32 = 0xff9a
+priv const KP_PAGE_DOWN: u32 = 0xff9b
+priv const KP_END: u32 = 0xff9c
+priv const KP_BEGIN: u32 = 0xff9d
+priv const KP_INSERT: u32 = 0xff9e
+priv const KP_DELETE: u32 = 0xff9f
+priv const KP_MULTIPLY: u32 = 0xffaa
+priv const KP_ADD: u32 = 0xffab
+priv const KP_SEPARATOR: u32 = 0xffac
+priv const KP_SUBTRACT: u32 = 0xffad
+priv const KP_DECIMAL: u32 = 0xffae
+priv const KP_DIVIDE: u32 = 0xffaf
+priv const KP_0: u32 = 0xffb0
+priv const KP_EQUAL: u32 = 0xffbd
+priv const XK_F1: u32 = 0xffbe
+priv const XK_SHIFT_L: u32 = 0xffe1
+priv const XK_SHIFT_R: u32 = 0xffe2
+priv const XK_CONTROL_L: u32 = 0xffe3
+priv const XK_CONTROL_R: u32 = 0xffe4
+priv const XK_CAPS_LOCK: u32 = 0xffe5
+priv const XK_META_L: u32 = 0xffe7
+priv const XK_META_R: u32 = 0xffe8
+priv const XK_ALT_L: u32 = 0xffe9
+priv const XK_ALT_R: u32 = 0xffea
+priv const XK_SUPER_L: u32 = 0xffeb
+priv const XK_SUPER_R: u32 = 0xffec
+priv const XK_HYPER_L: u32 = 0xffed
+priv const XK_HYPER_R: u32 = 0xffee
+priv const XK_DELETE: u32 = 0xffff
+
+priv fn named_key(name: str) -> Option<u32> {
+    let count: u64 = 0
+    let only: u32 = 0
+    for c in name.chars() {
+        let code: u32 = c
+        only = code
+        count += 1
+    }
+    if count == 1 { return .Some(keysym_of(if only >= 'A' && only <= 'Z' { only + 32 } else { only })) }
+    let low = std.text.ascii_lower_str(name)
+    let code: u32 = match low {
+        "up" => XK_UP,
+        "down" => XK_DOWN,
+        "left" => XK_LEFT,
+        "right" => XK_RIGHT,
+        "page_up" | "pageup" | "prior" => XK_PAGE_UP,
+        "page_down" | "pagedown" | "next" => XK_PAGE_DOWN,
+        "home" => XK_HOME,
+        "end" => XK_END,
+        "insert" => XK_INSERT,
+        "delete" => XK_DELETE,
+        "backspace" => XK_BACKSPACE,
+        "enter" | "return" => XK_RETURN,
+        "tab" => XK_TAB,
+        "escape" | "esc" => XK_ESCAPE,
+        "space" => ' ',
+        "equal" => '=',
+        "plus" => '+',
+        "minus" => '-',
+        "underscore" => '_',
+        "comma" => ',',
+        "period" => '.',
+        "slash" => '/',
+        "backslash" => '\\',
+        "bracketleft" => '[',
+        "bracketright" => ']',
+        "grave" => '`',
+        "semicolon" => ';',
+        "apostrophe" => '\'',
+        _ => {
+            if !low.starts_with("f") { return .None }
+            let n = std.num.parse_u32(low[1..].clone()) catch { _ => return .None }
+            if n < 1 || n > 35 { return .None }
+            XK_F1 + n - 1
+        }
+    }
+    .Some(code)
+}
+
+priv fn parse_combo(s: str) -> Option<Combo> {
+    let c = Combo {}
+    let parts = s.split("+")
+    // "ctrl+shift++" binds the plus key.
+    if s.ends_with("++") {
+        let _ = parts.try_pop()
+        let _ = parts.try_pop()
+        parts.push("plus")
+    }
+    let .Some(key) = parts.try_pop() else { return .None }
+    for p in parts {
+        match std.text.ascii_lower_str(p) {
+            "ctrl" | "control" => c.ctrl = true,
+            "shift" => c.shift = true,
+            "alt" | "opt" => c.alt = true,
+            "super" | "logo" | "cmd" => c.logo = true,
+            _ => return .None,
+        }
+    }
+    let .Some(code) = named_key(key) else { return .None }
+    c.key = code
+    .Some(c)
+}
+
+pub struct Bindings { priv map: Map<Combo, Action> }
+
+/// The defaults with the config's `[keys]` on top; appends what can't be parsed to `errors`.
+pub fn Bindings.new(user: [(str, str)], mut errors: Vec<str>) -> Bindings {
+    let map: Map<Combo, Action> = Map.new()
+    for d in DEFAULT_KEYS {
+        let .Some(c) = parse_combo(d.0) else { continue }
+        let .Some(a) = parse_action(d.1) else { continue }
+        map.insert(c, a)
+    }
+    for u in user {
+        let .Some(c) = parse_combo(u.0) else {
+            errors.push("keys: unknown key \"${u.0}\"")
+            continue
+        }
+        let .Some(a) = parse_action(u.1) else {
+            errors.push("keys: unknown action \"${u.1}\" for \"${u.0}\"")
+            continue
+        }
+        if a is .Unbound {
+            let _ = map.remove(c)
+        } else {
+            map.insert(c, a)
+        }
+    }
+    Bindings { map }
+}
+
+/// The action for a key, tried as its symbol and then as its unshifted symbol
+/// (ctrl+shift+bracketright also matches ctrl+shift+braceright).
+pub fn Bindings.lookup(b: Bindings, sym: Sym, base: Option<Sym>, m: Mods) -> Option<Action> {
+    let c = Combo { ctrl: m.ctrl, shift: m.shift, alt: m.alt, logo: m.logo, key: sym.fold() }
+    if b.map.lookup(c) is .Some(a) { return .Some(a) }
+    let .Some(other) = base else { return .None }
+    b.map.lookup(Combo { key: other.fold(), ..c })
+}
+
+pub fn is_modifier(code: u32) -> bool {
+    match code {
+        XK_SHIFT_L | XK_SHIFT_R | XK_CONTROL_L | XK_CONTROL_R | XK_ALT_L | XK_ALT_R | XK_SUPER_L | XK_SUPER_R
+        | XK_META_L | XK_META_R | XK_CAPS_LOCK | XK_NUM_LOCK | XK_ISO_LEVEL3 => true,
+        _ => false,
+    }
+}
+
+priv fn bit(on: bool, value: u32) -> u32 { if on { value } else { 0 } }
+
+priv fn letter_key(m: u32, ss3: bool, c: str) -> str {
+    if m > 1 { "\x1b[1;$m$c" } else if ss3 { "\x1bO$c" } else { "\x1b[$c" }
+}
+
+priv fn tilde_key(m: u32, n: u32) -> str { if m > 1 { "\x1b[$n;$m~" } else { "\x1b[$n~" } }
+
+/// What a key press sends in the legacy (xterm) encoding; empty for nothing.
+pub fn encode_legacy(sym: u32, text: str, m: Mods, app_cursor: bool) -> str {
+    let p = 1 + bit(m.shift, 1) + bit(m.alt, 2) + bit(m.ctrl, 4) + bit(m.logo, 8)
+    let esc = if m.alt { "\x1b" } else { "" }
+    match sym {
+        XK_UP | KP_UP => letter_key(p, app_cursor, "A"),
+        XK_DOWN | KP_DOWN => letter_key(p, app_cursor, "B"),
+        XK_RIGHT | KP_RIGHT => letter_key(p, app_cursor, "C"),
+        XK_LEFT | KP_LEFT => letter_key(p, app_cursor, "D"),
+        XK_HOME | KP_HOME => letter_key(p, app_cursor, "H"),
+        XK_END | KP_END => letter_key(p, app_cursor, "F"),
+        XK_INSERT | KP_INSERT => tilde_key(p, 2),
+        XK_DELETE | KP_DELETE => tilde_key(p, 3),
+        XK_PAGE_UP | KP_PAGE_UP => tilde_key(p, 5),
+        XK_PAGE_DOWN | KP_PAGE_DOWN => tilde_key(p, 6),
+        0xffbe => letter_key(p, true, "P"),
+        0xffbf => letter_key(p, true, "Q"),
+        0xffc0 => letter_key(p, true, "R"),
+        0xffc1 => letter_key(p, true, "S"),
+        0xffc2 => tilde_key(p, 15),
+        0xffc3 | 0xffc4 | 0xffc5 | 0xffc6 | 0xffc7 => tilde_key(p, 17 + sym - 0xffc3),
+        0xffc8 | 0xffc9 => tilde_key(p, 23 + sym - 0xffc8),
+        XK_BACKSPACE => if m.ctrl { "$esc\x08" } else { "$esc\x7f" },
+        XK_RETURN | KP_ENTER => "$esc\r",
+        XK_BACKTAB => "\x1b[Z",
+        XK_TAB => if m.shift { "\x1b[Z" } else { "$esc\t" },
+        XK_ESCAPE => "$esc\x1b",
+        _ => {
+            if sym == ' ' && m.ctrl { return "$esc\0" }
+            if text.is_empty() { "" } else { "$esc$text" }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum KeyKind { Press, Repeat, Release }
+
+/// A key event for the kitty keyboard protocol.
+pub struct KeyInput {
+    /// The keysym with modifiers applied, as the compositor's keymap gives it.
+    pub sym: Sym
+    /// The key's unshifted keysym in the active layout.
+    pub base: Option<Sym>
+    /// The key's keysym in the US layout (the "base layout key").
+    pub us: Option<Sym>
+    pub text: str
+    pub mods: Mods
+    pub kind: KeyKind
+}
+
+priv const SHIFT: u32 = 1
+priv const ALT: u32 = 2
+priv const CTRL: u32 = 4
+priv const SUPER: u32 = 8
+priv const CAPS: u32 = 64
+priv const NUM: u32 = 128
+
+/// The kitty protocol number of a functional key and its final byte.
+priv fn functional(sym: u32) -> Option<(u32, u8)> {
+    let u: u8 = 'u'
+    if sym >= XK_F1 + 12 && sym <= XK_F1 + 34 { return .Some((57376 + sym - (XK_F1 + 12), u)) }
+    if sym >= KP_0 && sym <= KP_0 + 9 { return .Some((57399 + sym - KP_0, u)) }
+    let r: (u32, u8) = match sym {
+        XK_ESCAPE => (27, 'u'),
+        XK_RETURN => (13, 'u'),
+        XK_TAB | XK_BACKTAB => (9, 'u'),
+        XK_BACKSPACE => (127, 'u'),
+        XK_INSERT => (2, '~'),
+        XK_DELETE => (3, '~'),
+        XK_LEFT => (1, 'D'),
+        XK_RIGHT => (1, 'C'),
+        XK_UP => (1, 'A'),
+        XK_DOWN => (1, 'B'),
+        XK_PAGE_UP => (5, '~'),
+        XK_PAGE_DOWN => (6, '~'),
+        XK_HOME => (1, 'H'),
+        XK_END => (1, 'F'),
+        XK_CAPS_LOCK => (57358, 'u'),
+        XK_SCROLL_LOCK => (57359, 'u'),
+        XK_NUM_LOCK => (57360, 'u'),
+        XK_PRINT => (57361, 'u'),
+        XK_PAUSE => (57362, 'u'),
+        XK_MENU => (57363, 'u'),
+        0xffbe => (1, 'P'),
+        0xffbf => (1, 'Q'),
+        0xffc0 => (13, '~'),
+        0xffc1 => (1, 'S'),
+        0xffc2 => (15, '~'),
+        0xffc3 | 0xffc4 | 0xffc5 | 0xffc6 | 0xffc7 => (17 + sym - 0xffc3, '~'),
+        0xffc8 | 0xffc9 => (23 + sym - 0xffc8, '~'),
+        KP_DECIMAL => (57409, 'u'),
+        KP_DIVIDE => (57410, 'u'),
+        KP_MULTIPLY => (57411, 'u'),
+        KP_SUBTRACT => (57412, 'u'),
+        KP_ADD => (57413, 'u'),
+        KP_ENTER => (57414, 'u'),
+        KP_EQUAL => (57415, 'u'),
+        KP_SEPARATOR => (57416, 'u'),
+        KP_LEFT => (57417, 'u'),
+        KP_RIGHT => (57418, 'u'),
+        KP_UP => (57419, 'u'),
+        KP_DOWN => (57420, 'u'),
+        KP_PAGE_UP => (57421, 'u'),
+        KP_PAGE_DOWN => (57422, 'u'),
+        KP_HOME => (57423, 'u'),
+        KP_END => (57424, 'u'),
+        KP_INSERT => (57425, 'u'),
+        KP_DELETE => (57426, 'u'),
+        KP_BEGIN => (57427, 'u'),
+        // XF86Audio keys.
+        0x1008ff14 => (57428, 'u'),
+        0x1008ff31 => (57429, 'u'),
+        0x1008ff15 => (57432, 'u'),
+        0x1008ff97 => (57433, 'u'),
+        0x1008ff3e => (57434, 'u'),
+        0x1008ff17 => (57435, 'u'),
+        0x1008ff16 => (57436, 'u'),
+        0x1008ff1c => (57437, 'u'),
+        0x1008ff11 => (57438, 'u'),
+        0x1008ff13 => (57439, 'u'),
+        0x1008ff12 => (57440, 'u'),
+        XK_SHIFT_L => (57441, 'u'),
+        XK_CONTROL_L => (57442, 'u'),
+        XK_ALT_L => (57443, 'u'),
+        XK_SUPER_L => (57444, 'u'),
+        XK_HYPER_L => (57445, 'u'),
+        XK_META_L => (57446, 'u'),
+        XK_SHIFT_R => (57447, 'u'),
+        XK_CONTROL_R => (57448, 'u'),
+        XK_ALT_R => (57449, 'u'),
+        XK_SUPER_R => (57450, 'u'),
+        XK_HYPER_R => (57451, 'u'),
+        XK_META_R => (57452, 'u'),
+        XK_ISO_LEVEL3 => (57453, 'u'),
+        XK_ISO_LEVEL5 => (57454, 'u'),
+        _ => return .None,
+    }
+    .Some(r)
+}
+
+/// The modifier bit a modifier key itself sets.
+priv fn modifier_bit(sym: u32) -> Option<u32> {
+    match sym {
+        XK_SHIFT_L | XK_SHIFT_R => .Some(SHIFT),
+        XK_CONTROL_L | XK_CONTROL_R => .Some(CTRL),
+        XK_ALT_L | XK_ALT_R | XK_META_L | XK_META_R => .Some(ALT),
+        XK_SUPER_L | XK_SUPER_R => .Some(SUPER),
+        XK_CAPS_LOCK => .Some(CAPS),
+        XK_NUM_LOCK => .Some(NUM),
+        XK_HYPER_L | XK_HYPER_R | XK_ISO_LEVEL3 | XK_ISO_LEVEL5 => .Some(0),
+        _ => .None,
+    }
+}
+
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+/// The protocol's code for a key that types a character.
+priv fn code_of(s: Option<Sym>) -> Option<u32> {
+    let .Some(k) = s else { return .None }
+    if is_control(k.ch) { .None } else { .Some(k.lower) }
+}
+
+/// What a key event sends under the kitty keyboard protocol with `flags` (not 0) in effect; empty
+/// for nothing.
+pub fn encode_kitty(k: KeyInput, flags: u32, app_cursor: bool) -> str {
+    let all = flags & 8 != 0
+    let release = k.kind is .Release
+    if release && flags & 2 == 0 { return "" }
+    let mo = k.mods
+    let m = bit(mo.shift, SHIFT) | bit(mo.alt, ALT) | bit(mo.ctrl, CTRL) | bit(mo.logo, SUPER) | bit(mo.caps, CAPS)
+        | bit(mo.num, NUM)
+    // A modifier key's own bit as it is after the event.
+    if modifier_bit(k.sym.code) is .Some(own) {
+        if !all { return "" }
+        m = if release { m & ~own } else { m | own }
+    }
+    let plain = m & ~(SHIFT | CAPS | NUM) == 0
+    let text = k.text.clone()
+    for c in k.text.chars() {
+        let code: u32 = c
+        if is_control(code) { text = "" }
+    }
+    let func = functional(k.sym.code)
+    let keypad = k.sym.code >= KP_SPACE && k.sym.code <= KP_EQUAL
+    if !all {
+        // Text keys send their text; only a release needs an escape code.
+        if !text.is_empty() && !release && plain && (func is .None || keypad) { return text }
+        if m & ~(CAPS | NUM) == 0 {
+            match k.sym.code {
+                XK_RETURN => return if release { "" } else { "\r" },
+                XK_TAB => return if release { "" } else { "\t" },
+                XK_BACKSPACE => return if release { "" } else { "\x7f" },
+                _ => {}
+            }
+        }
+    }
+    // Lock modifiers are not reported for text keys unless all keys are.
+    if !all && func is .None && code_of(.Some(k.sym)) is .Some(_) { m = m & ~(CAPS | NUM) }
+    let event: u32 = if flags & 2 == 0 { 1 } else {
+        match k.kind {
+            .Press => 1,
+            .Repeat => 2,
+            .Release => 3,
+        }
+    }
+    let p = m + 1
+    let mods = if event > 1 { ";$p:$event" } else if p > 1 { ";$p" } else { "" }
+    let last: u8 = 'u'
+    let num: u32 = 0
+    if func is .Some(f) {
+        num = f.0
+        last = f.1
+    } else {
+        if code_of(k.base) is .Some(c) {
+            num = c
+        } else if code_of(.Some(k.sym)) is .Some(c) {
+            num = c
+        } else {
+            // Text with no key behind it (composed characters).
+            return if release { "" } else { text }
+        }
+    }
+    if last == 'u' {
+        let key = "$num"
+        if flags & 4 != 0 && func is .None {
+            let shifted: u32 = if m & SHIFT != 0 && !is_control(k.sym.ch) && k.sym.ch != num { k.sym.ch } else { 0 }
+            let us = code_of(k.us) ?? num
+            if shifted != 0 { key.push(":$shifted") }
+            if us != num { key.push(if shifted != 0 { ":$us" } else { "::$us" }) }
+        }
+        if !text.is_empty() && all && flags & 16 != 0 && !release {
+            let codes = ""
+            for c in text.chars() {
+                let code: u32 = c
+                if !codes.is_empty() { codes.push(":") }
+                codes.push("$code")
+            }
+            // An empty field when only the text field follows.
+            return "\x1b[$key${if mods.is_empty() { ";" } else { mods }};${codes}u"
+        }
+        return "\x1b[$key${mods}u"
+    }
+    if last == '~' { return "\x1b[$num$mods~" }
+    let letter = std.text.from_utf8([last]) catch { _ => "" }
+    if p == 1 && event == 1 {
+        let ss3 = last == 'P' || last == 'Q' || last == 'S' || app_cursor
+        return if ss3 && !all { "\x1bO$letter" } else { "\x1b[$letter" }
+    }
+    "\x1b[1$mods$letter"
+}

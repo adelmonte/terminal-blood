@@ -1,0 +1,44 @@
+namespace terminal
+
+test "overrides" {
+    let e = ""
+    let c = parse_config("[font]\nsize = 10.0", "x", ["font.size=12.5", "font.family=JetBrains Mono", "window.padding=0", "keys.ctrl+tab=none"], mut e)
+    assert e == ""
+    assert c.font.size == 12.5
+    assert c.font.family == "JetBrains Mono"
+    assert c.window.padding == 0.0
+    assert c.keys == [("ctrl+tab", "none")]
+}
+
+test "open action matching" {
+    let a = OpenAction { protocol: ["file"], mime: ["image/*", "text/plain"], command: ["x"] }
+    assert a.matches("file", "image/png")
+    assert a.matches("FILE", "text/plain")
+    assert !a.matches("file", "text/html")
+    assert !a.matches("https", "image/png")
+    assert OpenAction { protocol: [], mime: [], command: ["x"] }.matches("https", "")
+}
+
+test "mistakes in the config" {
+    let e = ""
+    let c = parse_config("[font]\nsize = 20\nweight = 3", "conf", ["font.size=9", "nope=1"], mut e)
+    assert e == "conf: unknown setting font.weight\n-o unknown setting nope"
+    assert c.font.size == 9.0
+    e = ""
+    let _ = parse_config("[colors]\ncursor = \"red\"", "conf", [], mut e)
+    assert e == "conf: colors.cursor: not a color: \"red\" (use \"#rrggbb\")"
+    e = ""
+    let _ = parse_config("a = ", "conf", [], mut e)
+    assert e.starts_with("conf:1:")
+}
+
+test "colors" {
+    assert parse_color("#0d73cc") == .Some(vt.Rgb { r: 13, g: 115, b: 204 })
+    assert parse_color("rgb:f/80/ffff") == .Some(vt.Rgb { r: 255, g: 128, b: 255 })
+    assert parse_color("#12") is .None
+    let e = ""
+    let c = parse_config("[colors.palette]\n1 = \"#010203\"\n200 = \"#040506\"", "x", [], mut e)
+    let p = c.vt_palette()
+    assert p.get(.Palette(1)) == vt.Rgb { r: 1, g: 2, b: 3 }
+    assert p.get(.Palette(200)) == vt.Rgb { r: 4, g: 5, b: 6 }
+}
