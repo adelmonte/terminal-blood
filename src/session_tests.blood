@@ -147,3 +147,90 @@ test "cell size queries, split anywhere" {
     assert std.text.from_utf8_lossy(s.replies.view_of()) == "\x1b[6;18;9t"
     assert s.text(false) == "abc\n"
 }
+
+test "overwriting part of sized text clears the rest" {
+    let s = Session.new(6, 20, Config.new())
+    provide { std.sys.MemFs } {
+        s.feed(std.bytes.of_str("\x1b]66;s=2;Big\x07ok"))
+        assert s.text(false).starts_with("Big")
+        s.feed(std.bytes.of_str("\x1b[2;3Hx"))
+        assert s.text(false).starts_with("B  gok\n")
+        assert s.char_at(Point { line: 1, col: 2 }) == 'x'
+        s.feed(std.bytes.of_str("\x1b[4;1H\x1b]66;s=2;AB\x07\x1b[5;4H\x1b[K"))
+        assert s.text(false).ends_with("\n\nA\n")
+        // Half of it has scrolled off.
+        s.feed(std.bytes.of_str("\x1b[H\x1b[2J\x1b]66;s=2;AB\x07\x1b[6;1H\n"))
+        assert s.t.palette_color(.Palette(1)) != s.t.palette_color(.Palette(2))
+        assert screen_cell(s.t.primary, s.t.primary.live_abs_row(0), 0).codepoint() == SIZED_FILLER
+    }
+}
+
+test "graphics feature queries" {
+    let s = Session.new(5, 20, Config.new())
+    provide { std.sys.MemFs } {
+        s.feed(std.bytes.of_str("\x1b_Ga=q,i=3,e=T,f=1"))
+        s.feed(std.bytes.of_str("00,N=1,c=0;\x1b\\\x1b_Ga=q,i=4,e=f;\x1b\\"))
+    }
+    assert std.text.from_utf8_lossy(s.replies.view_of()) == "\x1b_Gi=3,e=T,f=100;OK\x1b\\\x1b_Gi=4;OK\x1b\\"
+}
+
+test "clearing the screen takes its images" {
+    let s = Session.new(6, 20, Config.new())
+    let _ = s.resize(6, 20, 10, 20)
+    provide { std.sys.MemFs } {
+        s.feed(std.bytes.of_str("\x1b_Ga=T,i=5,f=24,s=1,v=1;AAAA\x1b\\"))
+        assert s.t.kitty_placement_count() == 1
+        s.feed(std.bytes.of_str("\x1b[2"))
+        s.feed(std.bytes.of_str("J\x1b[3J\x1b[H"))
+        assert s.t.kitty_placement_count() == 0
+        assert s.t.kitty_image_count() == 1
+    }
+}
+
+priv fn image_row(s: Session) -> i64 {
+    for p in s.t.sink.kitty.placements {
+        if p.anchor is .Absolute { abs_row, .. } { return abs_row.to_i64() - s.t.primary.evicted_rows.to_i64() - s.t.primary.live_abs_row(0).to_i64() }
+    }
+    -100
+}
+
+test "images move with their lines" {
+    let s = Session.new(8, 20, Config.new())
+    let _ = s.resize(8, 20, 10, 20)
+    provide { std.sys.MemFs } {
+        s.feed(std.bytes.of_str("\x1b[4;1H\x1b_Ga=T,i=5,f=24,s=1,v=1;AAAA\x1b\\"))
+        assert image_row(s) == 3
+        let steps: Vec<(str, i64)> = [
+            ("\x1b[2;1H\x1b[2L", 5), ("\x1b[M", 4), ("\x1b[8;1H\x1b[L", 4), ("\x1b[2;7r\x1b[7;1Hx\ny", 3), ("\x1b[2;1H\x1bM", 4),
+            ("\x1b[2S", 2), ("\x1b[T", 3), ("\x1b[r\x1b[H\x1bM", 4), ("\x1b[8;1H\n", 3), ("\x1b[1;5r\x1b[5;1H\n", 2), ("\x1b[6;8r\x1b[8;1H\n\n", 2),
+            ("\x1b[2;7r\x1b[7;1H\n\n", -100),
+        ]
+        for step in steps {
+            s.feed(std.bytes.of_str(step.0))
+            assert image_row(s) == step.1
+        }
+        s.feed(std.bytes.of_str("\x1b[r\x1b[4;1H\x1b_Ga=T,i=5,f=24,s=1,v=1;AAAA\x1b\\\x1b[H\x1b[3L"))
+        assert image_row(s) == 6
+    }
+}
+
+test "clearing into the history keeps the images" {
+    let s = Session.new(6, 20, Config.new())
+    let _ = s.resize(6, 20, 10, 20)
+    provide { std.sys.MemFs } {
+        s.feed(std.bytes.of_str("a\r\n\x1b_Ga=T,i=5,f=24,s=1,v=1,C=1;AAAA\x1b\\\r\nb\x1b[22J"))
+        assert s.text(false) == "\n"
+        assert s.text(true) == "a\n\nb\n"
+        assert image_row(s) == -2
+    }
+}
+
+test "animations are refused, and their frames not kept" {
+    let s = Session.new(5, 20, Config.new())
+    provide { std.sys.MemFs } {
+        s.feed(std.bytes.of_str("\x1b_Ga=T,i=5,f=24,s=1,v=1,q=2;AAAA\x1b\\\x1b_Ga=f,i=5,f=24,s=1,v=1,q=2;AAAA\x1b\\\x1b_Ga=a,i=5,s=3\x1b\\"))
+    }
+    assert s.t.kitty_placement_count() == 1
+    assert s.t.kitty_used_bytes() == 3
+    assert std.text.from_utf8_lossy(s.replies.view_of()) == "\x1b_Gi=5;EINVAL:unsupported action\x1b\\"
+}

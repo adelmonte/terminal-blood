@@ -7,8 +7,10 @@ bundle Machine = { Sys, Wl, Xkb, Egl, Gl, Ft, Fc, std.Unsafe, std.sys.Fs, std.sy
 const MS: u64 = 1_000_000
 /// Longest a program may hold back drawing with synchronized output.
 const SYNC_TIMEOUT: u64 = 150 * MS
-/// Time between the steps of a cursor fading in and out.
-const FADE_STEP: u64 = 33 * MS
+/// Steps between a faded out cursor and a solid one. It fades fastest halfway, where this makes
+/// some 30 frames a second; elsewhere there is less to show.
+const FADE_LEVELS: f32 = 12.0
+const FADE_STEP: u64 = 8 * MS
 const BELL_GAP: u64 = 100 * MS
 /// Most of a program's output taken before looking at anything else.
 const READ_MAX: u64 = 4 << 20
@@ -174,8 +176,9 @@ pub struct App {
     last_input: u64
     blink_at: Option<u64> = .None
     fade_at: Option<u64> = .None
+    /// The step of the fade last drawn.
+    faded: f32 = 0.0
     sync_at: Option<u64> = .None
-    last_draw: u64
     last_bell: u64 = 0
     // Other programs.
     pub offers: Vec<Offer>
@@ -339,10 +342,18 @@ priv fn App.update_trail(mut a: App) -> Option<Corners> {
 priv fn App.animating(mut a: App) -> bool {
     if a.panes[a.active()].trail is .Some(t) && t.active { return true }
     if a.frame_pending || !a.cfg.cursor.blink_ease || !a.blinking() { return false }
-    let due = a.last_draw + FADE_STEP
-    if a.now >= due { return true }
+    let level = a.fade_level(a.now)
+    if level != a.faded { return true }
+    let due = a.now + FADE_STEP
+    while a.fade_level(due) == level && due < a.now + seconds(a.cfg.cursor.blink_interval) { due += FADE_STEP }
     a.fade_at = .Some(due)
     false
+}
+
+/// How solid a fading cursor is, in steps.
+priv fn App.fade_level(a: App, at: u64) -> f32 {
+    let phase = (at - std.num.min(a.last_input, at)).to_f32() / 1e9 / a.cfg.cursor.blink_interval
+    std.f32.round((0.5 + 0.5 * std.f32.cos(3.1415927 * phase)) * FADE_LEVELS)
 }
 
 pub fn scrollbar_shown(mode: ScrollbarMode, s: Session) -> bool {
@@ -361,8 +372,8 @@ priv fn App.draw(mut a: App) needs { Machine } {
     let blinking = a.blinking()
     let alpha: f32 = 1.0
     if cc.blink_ease && blinking {
-        let phase = (a.now - a.last_input).to_f32() / 1e9 / cc.blink_interval
-        alpha = 0.5 + 0.5 * std.f32.cos(3.1415927 * phase)
+        a.faded = a.fade_level(a.now)
+        alpha = a.faded / FADE_LEVELS
     }
     let hidden = !cc.blink_ease && !a.blink_on && blinking
     let visible = a.visible()
@@ -408,7 +419,6 @@ priv fn App.draw(mut a: App) needs { Machine } {
     a.r.draw_shapes(mut a.fonts, shapes)
     a.r.finish()
     a.frame_pending = true
-    a.last_draw = a.now
     a.dirty = false
 }
 
@@ -1031,7 +1041,7 @@ pub fn run(move o: Options) needs { Machine } fails { Failure } {
     let a = App {
         win, kb: Keyboard.new(if locale.is_empty() { "C" } else { locale }), r, fonts, bindings, panes: [], tabs: [], tab_history: [],
         tab_hits: [], shell: [shell], start_dir, font_size: cfg.font.size, width: w, height: h, title_locked: o.title is .Some(_),
-        consumed: [], cell: (0, 0), now, last_input: now, last_draw: now, offers: [], readings: [], writings: [], dnd: Dnd.new(), cfg,
+        consumed: [], cell: (0, 0), now, last_input: now, offers: [], readings: [], writings: [], dnd: Dnd.new(), cfg,
         app_id: o.app_id.clone(), passthrough: o.passthrough.clone(), buf: Vec.filled(65536, 0),
     }
     a.listen(mut errors)

@@ -103,12 +103,85 @@ enum Found {
     Style(u8, u64),
     /// A reset of the terminal's modes.
     Reset(u64),
+    /// The start of an image command, or the end of a string.
+    Image,
+    StringEnd,
+    /// Clears the screen; images go with it.
+    Clear(u64),
     /// Asks for the size of a cell.
     CellSize(u64),
 }
 
 /// Terminfo queries, which kitty's own terminfo entry already answers.
 const TERMINFO_QUERY: u32 = 1000
+/// Which parts of the graphics protocol work, asked with `a=q,e=...`.
+const GRAPHICS_QUERY: u32 = 1001
+
+/// Animations, which are not supported: an image shows its first frame.
+const ANIMATION: u32 = 1002
+
+/// Whether an ESC _ G command is one of the above, or 0; .None if it is too short to tell.
+priv fn graphics_kind(rest: [u8]) -> Option<u32> {
+    let action: u8 = 't'
+    let feature = false
+    let i: u64 = 3
+    let end = std.num.min(rest.len(), 256)
+    while i < end {
+        let b = rest[i]
+        if b == ';' || b == 0x1b {
+            let animates = action == 'f' || action == 'a' || action == 'c'
+            return .Some(if animates { ANIMATION } else if action == 'q' && feature { GRAPHICS_QUERY } else { 0 })
+        }
+        if (rest[i - 1] == 'G' || rest[i - 1] == ',') && i + 2 < end && rest[i + 1] == '=' {
+            if b == 'a' { action = rest[i + 2] }
+            if b == 'e' { feature = true }
+        }
+        i += 1
+    }
+    if end == 256 { .Some(0) } else { .None }
+}
+
+/// Answers a feature query: the action, if supported, and each given key that is supported with
+/// that value.
+priv fn feature_reply(control: str, animation: bool) -> str {
+    let (id, number, quiet, feature) = ("0", "", "0", "")
+    for kv in control.split(",") {
+        if kv.len() < 3 || kv.byte(1) != '=' { continue }
+        let v = kv[2..].clone()
+        match kv.byte(0) {
+            'i' => { id = v },
+            'I' => { number = v },
+            'q' => { quiet = v },
+            'e' => { feature = v },
+            _ => {},
+        }
+    }
+    if id == "0" && number.is_empty() { return "" }
+    if animation {
+        let tag = if number.is_empty() { "" } else { ",I=$number" }
+        return if quiet == "2" { "" } else { "\x1b_Gi=$id$tag;EINVAL:unsupported action\x1b\\" }
+    }
+    if quiet != "0" { return "" }
+    let supported = match feature {
+        "t" | "T" | "p" => "ftosvSOiIpmqxywhXYcrCUzPQHV",
+        "d" => "diIpxyzq",
+        "q" => "ftosvSOiIq",
+        _ => "",
+    }
+    let out = "\x1b_Gi=$id"
+    if !number.is_empty() { out.push(",I=$number") }
+    if !supported.is_empty() {
+        out.push(",e=$feature")
+        for kv in control.split(",") {
+            if kv.len() < 3 || kv.byte(1) != '=' || kv[2..] == "0" { continue }
+            let k = kv.byte(0)
+            let known = k == 'a' || k == 'e' || k == 'i' || k == 'I' || k == 'q'
+            if !known && supported.contains(kv[..1].clone()) { out.push(",$kv") }
+        }
+    }
+    out.push(";OK\x1b\\")
+    out
+}
 
 priv fn starts(rest: [u8], what: str) -> bool {
     let n = std.num.min(rest.len(), what.len())
@@ -142,6 +215,8 @@ priv fn found_at(rest: [u8]) -> Found {
             if digit {
                 if rest.len() == 3 { return .Cut }
                 if b == '1' && rest[3] == '6' { return if rest.len() == 4 { .Cut } else if rest[4] == 't' { .CellSize(5) } else { .Plain } }
+                if b == '2' && rest[3] == 'J' { return .Clear(4) }
+                if b == '2' && rest[3] == '2' { return if rest.len() == 4 { .Cut } else if rest[4] == 'J' { .Clear(5) } else { .Plain } }
                 if rest[3] != ' ' { return .Plain }
                 return if rest.len() == 4 { .Cut } else if rest[4] == 'q' { .Style(b - '0', 5) } else { .Plain }
             }
@@ -153,6 +228,13 @@ priv fn found_at(rest: [u8]) -> Found {
             if !starts(rest, "\x1bP+q") { return .Plain }
             if rest.len() < 4 { .Cut } else { .String(TERMINFO_QUERY, 4) }
         },
+        '_' => {
+            if rest.len() == 2 { return .Cut }
+            if rest[2] != 'G' { return .Plain }
+            let .Some(kind) = graphics_kind(rest) else { return .Cut }
+            if kind != 0 { .String(kind, 3) } else { .Image }
+        },
+        '\\' => .StringEnd,
         'c' => .Reset(2),
         _ => .Plain,
     }
@@ -169,14 +251,75 @@ pub fn Session.feed(mut s: Session, data: [u8]) needs { std.sys.Fs } {
         s.scan(all.view_of())
     }
     if watched is .Some(w) { if s.watched_hash(w) != w.hash { s.marked = .None } }
+    if !s.sized.is_empty() {
+        if s.t.is_alt_screen() { mend_blocks(mut s.t.alt, s.sized, s.sized_next) } else { mend_blocks(mut s.t.primary, s.sized, s.sized_next) }
+    }
     s.take_events()
     s.dirty = true
+}
+
+/// A block of sized text on the screen.
+@derive(Copy)
+struct Block {
+    row: u64
+    col: u64
+    index: u64
+    /// How many blocks came after it.
+    age: u64
+}
+
+/// Clears what is left of blocks of sized text that were partly overwritten.
+priv fn mend_blocks(mut s: vt.Screen, sized: [SizedText], next: u64) {
+    let (rows, cols) = (s.rows, s.cols)
+    let blocks: Vec<Block> = []
+    let filler = false
+    for row in 0..rows {
+        for col in 0..cols {
+            let c = screen_cell(s, s.live_abs_row(row), col).codepoint()
+            if !is_sized(c) { continue }
+            filler = true
+            let .Some(index) = sized_index(c) else { continue }
+            if index < sized.len() { blocks.push(Block { row, col, index, age: (next + SIZED_MAX - 1 - index) % SIZED_MAX }) }
+        }
+    }
+    if !filler { return }
+    // Where two overlap, the newer one is whole.
+    let order: Vec<u64> = []
+    for i in 0..blocks.len() { order.push(blocks[i].age << 32 | i) }
+    order.sort()
+    let kept: Vec<bool> = Vec.filled(rows * cols, false)
+    for o in order {
+        let b = blocks[o & 0xffffffff]
+        let (w, h) = (sized[b.index].cols.to_u64(), sized[b.index].scale.to_u64())
+        let whole = b.col + w <= cols
+        for y in b.row..std.num.min(b.row + h, rows) {
+            for x in b.col..std.num.min(b.col + w, cols) {
+                let own = (y == b.row && x == b.col) || screen_cell(s, s.live_abs_row(y), x).codepoint() == SIZED_FILLER
+                if !own || kept[y * cols + x] { whole = false }
+            }
+        }
+        if !whole { continue }
+        for y in b.row..std.num.min(b.row + h, rows) { for x in b.col..b.col + w { kept[y * cols + x] = true } }
+    }
+    for col in 0..cols {
+        // The tops of blocks may have scrolled off.
+        let above = s.live_abs_row(0) > 0
+        for row in 0..rows {
+            let loc = s.pages.locate(s.live_abs_row(row))
+            let c = screen_cell(s, s.live_abs_row(row), col).codepoint()
+            if c != SIZED_FILLER { above = false }
+            if !is_sized(c) || kept[row * cols + col] || above { continue }
+            s.pages.pages[loc.page_id.to_u64()].cells[loc.cell_off + col] = 0
+            s.mark_dirty(row)
+        }
+    }
 }
 
 priv fn Session.scan(mut s: Session, data: [u8]) needs { std.sys.Fs } {
     let n = data.len()
     let at: u64 = 0
     let from: u64 = 0
+    let imaging = true
     while at < n {
         if s.osc is .Some(number) {
             at = s.string_bytes(data, at, number)
@@ -187,6 +330,19 @@ priv fn Session.scan(mut s: Session, data: [u8]) needs { std.sys.Fs } {
         if esc == n { break }
         match found_at(data[esc..]) {
             .Plain => { at = esc + 2 },
+            // What follows an image has to know that it is there.
+            .Image => {
+                at = esc + 2
+                imaging = true
+            },
+            .StringEnd => {
+                at = esc + 2
+                if imaging {
+                    s.pass(data[from..at])
+                    from = at
+                    imaging = false
+                }
+            },
             .Cut => {
                 s.pass(data[from..esc])
                 s.held.push_bytes(data[esc..])
@@ -211,6 +367,17 @@ priv fn Session.scan(mut s: Session, data: [u8]) needs { std.sys.Fs } {
                     _ => .Block,
                 }
                 s.t.modes.cursor_blink = style % 2 == 1 || style == 0
+            },
+            .Clear(len) => {
+                s.pass(data[from..esc])
+                at = esc + len
+                if len == 5 && s.scrolls_whole() {
+                    s.keep_screen()
+                } else if s.t.kitty_placement_count() > 0 {
+                    s.pass(std.bytes.of_str("\x1b_Ga=d,d=a,q=2;\x1b\\"))
+                }
+                s.pass(std.bytes.of_str("\x1b[2J"))
+                from = at
             },
             .CellSize(len) => {
                 s.pass(data[from..esc])
@@ -268,7 +435,127 @@ priv fn Session.string_bytes(mut s: Session, data: [u8], from: u64, number: u32)
 }
 
 /// Feeds the emulator, reading the files that image transfers name.
+/// Runs output. The emulator leaves images where they are when part of the screen scrolls, so
+/// while there are some, whatever may scroll is run by itself and they are moved after it.
 priv fn Session.pass(mut s: Session, data: [u8]) needs { std.sys.Fs } {
+    let from: u64 = 0
+    while s.t.kitty_placement_count() > 0 && from < data.len() {
+        let .Some((at, end)) = next_mover(data, from, s.scrolls_whole()) else { break }
+        s.run(data[from..at])
+        s.move_images(data[at..end])
+        from = end
+    }
+    s.run(data[from..])
+}
+
+/// Whether line feeds scroll the whole screen into the history.
+priv fn Session.scrolls_whole(s: Session) -> bool {
+    !s.t.is_alt_screen() && s.t.primary.scroll_top == 0 && s.t.primary.scroll_bottom + 1 == s.t.rows()
+}
+
+/// Where the next sequence starts and ends that may scroll part of the screen (or, being the one
+/// that sets which part, changes what does).
+priv fn next_mover(data: [u8], from: u64, whole: bool) -> Option<(u64, u64)> {
+    let n = data.len()
+    let i = from
+    while i < n {
+        let b = data[i]
+        if !whole && b >= 0x0a && b <= 0x0c { return .Some((i, i + 1)) }
+        if b != 0x1b || i + 1 >= n {
+            i += 1
+            continue
+        }
+        let c = data[i + 1]
+        if c == 'M' || (!whole && (c == 'D' || c == 'E')) { return .Some((i, i + 2)) }
+        if c != '[' {
+            i += 2
+            continue
+        }
+        let j = i + 2
+        while j < n && ((data[j] >= '0' && data[j] <= '9') || data[j] == ';') { j += 1 }
+        if j < n {
+            let f = data[j]
+            if f == 'L' || f == 'M' || f == 'S' || f == 'T' || f == 'r' { return .Some((i, j + 1)) }
+        }
+        i = j
+    }
+    .None
+}
+
+/// How a screen scrolls, and where its first line is.
+@derive(Copy)
+struct Scrolling {
+    row: u64
+    top: u64
+    bottom: u64
+    /// The stable line at the top of the screen.
+    base: i64
+}
+
+priv fn scrolling(s: vt.Screen) -> Scrolling {
+    Scrolling { row: s.cursor.row, top: s.scroll_top, bottom: s.scroll_bottom, base: (s.evicted_rows + s.live_abs_row(0)).to_i64() }
+}
+
+/// Runs one sequence `next_mover` found and moves the images along with their lines.
+priv fn Session.move_images(mut s: Session, seq: [u8]) needs { std.sys.Fs } {
+    let alt = s.t.is_alt_screen()
+    let was = if alt { scrolling(s.t.alt) } else { scrolling(s.t.primary) }
+    s.run(seq)
+    let base = (if alt { scrolling(s.t.alt) } else { scrolling(s.t.primary) }).base
+    let count: i64 = 0
+    for b in seq { if b >= '0' && b <= '9' && count < 100_000 { count = count * 10 + (b - '0').to_i64() } }
+    count = std.num.max(count, 1)
+    let last = seq[seq.len() - 1]
+    let csi = seq.len() > 2
+    let inside = was.row >= was.top && was.row <= was.bottom
+    let top = if csi && (last == 'L' || last == 'M') { was.row } else { was.top }
+    // Lines the text between `top` and the bottom margin moved up by.
+    let by: i64 = if !csi {
+        if seq.len() == 2 && last == 'M' { if was.row == was.top { -1 } else { 0 } } else if was.row == was.bottom { 1 } else { 0 }
+    } else {
+        match last {
+            'L' => if inside { -count } else { 0 },
+            'M' => if inside { count } else { 0 },
+            'S' => count,
+            'T' => -count,
+            _ => 0,
+        }
+    }
+    if by == 0 { return }
+    let gone: Vec<u64> = []
+    for i in 0..s.t.sink.kitty.placements.len() {
+        let p = s.t.sink.kitty.placements[i]
+        if p.alt_screen != alt { continue }
+        let .Absolute { row_id, abs_row, col } = p.anchor else { continue }
+        let y = abs_row.to_i64() - was.base
+        if y < 0 { continue }
+        if y >= top.to_i64() && y <= was.bottom.to_i64() {
+            y -= by
+            if y < top.to_i64() || y > was.bottom.to_i64() {
+                // Into the history, or off the edge.
+                if !(top == 0 && by > 0 && base > was.base) { gone.push(i) }
+                continue
+            }
+        }
+        s.t.sink.kitty.placements[i].anchor = .Absolute { row_id, abs_row: (base + y).to_u64(), col }
+    }
+    while gone.try_pop() is .Some(i) { try { let _ = s.t.sink.kitty.placements.remove(i)? } catch { NotFound { .. } => {} } }
+}
+
+/// What `CSI 22 J` does before clearing: moves the screen's text into the history.
+priv fn Session.keep_screen(mut s: Session) needs { std.sys.Fs } {
+    let rows = s.t.rows()
+    let used: u64 = 0
+    for y in 0..rows {
+        for col in 0..s.t.cols() {
+            let c = screen_cell(s.t.primary, s.t.primary.live_abs_row(y), col)
+            if !(c.tag() is .Codepoint) || (c.codepoint() != 0 && c.codepoint() != ' ') { used = y + 1; break }
+        }
+    }
+    if used > 0 { s.pass(std.bytes.of_str("\x1b[${used}S")) }
+}
+
+priv fn Session.run(mut s: Session, data: [u8]) needs { std.sys.Fs } {
     let at: u64 = 0
     while at < data.len() {
         let step = s.t.feed_until_kitty_transfer(data[at..])
@@ -343,6 +630,8 @@ priv fn Session.string_done(mut s: Session, number: u32) needs { std.sys.Fs } {
             s.notes.push(.Dnd(meta, payload))
         },
         99 => s.notification_part(body),
+        GRAPHICS_QUERY => s.replies.push_str(feature_reply(cut(body).0, false)),
+        ANIMATION => s.replies.push_str(feature_reply(cut(body).0, true)),
         777 => {
             let (kind, rest) = cut(body)
             if kind != "notify" { return }
@@ -522,7 +811,7 @@ priv fn screen_cell(s: vt.Screen, row: u64, col: u64) -> vt.Cell {
 }
 
 /// The first character in a cell.
-priv fn Session.char_at(s: Session, p: Point) -> u32 {
+pub fn Session.char_at(s: Session, p: Point) -> u32 {
     let c = s.cell_at(p)
     if c.tag() is .Grapheme {
         if !s.row_there(p.line) { return ' ' }

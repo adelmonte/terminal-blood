@@ -1,0 +1,9 @@
+#!/usr/bin/python3
+# raw tty; prints argv[1] (escapes), logs every byte to $OUT/keys(.N)
+import sys,os,tty,signal
+out=os.environ['OUT']+'/'+(sys.argv[2] if len(sys.argv)>2 else 'keys')
+tty.setraw(0); os.write(1,sys.argv[1].encode().decode('unicode_escape').encode('latin1'))
+while True:
+    d=os.read(0,65536)
+    if not d: break
+    f=os.open(out,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600); os.write(f,d); os.close(f)

@@ -1,0 +1,3 @@
+#!/usr/bin/python3
+import sys,os
+f=os.open(os.environ["OUT"]+"/spawned",os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600);os.write(f,("\t".join(["bell"]+sys.argv[1:])+"\n").encode())

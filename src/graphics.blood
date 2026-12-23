@@ -156,7 +156,9 @@ pub fn Session.image_quads(s: Session, id: u32, ox: f32, oy: f32, cw: f32, ch: f
     if kitty.placements.is_empty() { return out }
     let alt = s.t.is_alt_screen()
     let top = s.shown_line(0).to_i64()
+    let virtual = false
     for p in kitty.placements {
+        if p.anchor is .Virtual { virtual = true }
         if p.alt_screen != alt { continue }
         let .Some((row, col)) = s.placed_at(p, 0) else { continue }
         let .Some(i) = kitty.get_image(p.image_id) else { continue }
@@ -193,8 +195,10 @@ pub fn Session.image_quads(s: Session, id: u32, ox: f32, oy: f32, cw: f32, ch: f
             }
         })
     }
-    for run in s.t.kitty_viewport_placeholders() {
-        if s.placeholder_quad(run, id, ox, oy, cw, ch) is .Some(q) { out.push(q) }
+    if virtual {
+        for run in s.t.kitty_viewport_placeholders() {
+            if s.placeholder_quad(run, id, ox, oy, cw, ch) is .Some(q) { out.push(q) }
+        }
     }
     out.sort_by { a, b => std.Ord.cmp(a.z, b.z) }
     out

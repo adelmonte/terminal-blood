@@ -1,3 +1,7 @@
 .blood/
 /replay
 /terminal
+/tests/tb
+/tests/compare/run-*
+/tests/compare/l-*
+/tests/compare/cmpf
