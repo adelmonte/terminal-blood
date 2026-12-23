@@ -27,6 +27,8 @@ Comp.step=step
 def idle(t):
     r=Run(EXE[t],['-e','cat'],cfg,tag='idle-'+t); c=r.c; c.focus(); c.pump(1,cap=1); a=cpu(r.p.pid); f=c.frames; c.pump(10,cap=10); b=cpu(r.p.pid); g=c.frames; c.focus(False); c.pump(1,cap=1); x=cpu(r.p.pid); c.pump(10,cap=10); y=cpu(r.p.pid); r.stop(); return f'{t}: focused {(b-a)*10:.1f}% ({(g-f)/10:.0f} frames/s), unfocused {(y-x)*10:.1f}%'
 def speed(t):
+    if not os.path.exists('big'):
+        rnd=random.Random(1); open('big','w').write(''.join(f'\x1b[3{rnd.randint(1,7)}m'+' '.join(rnd.choice(('output','of','a','build','warning:','src/main.rs','│','0x7ffe')) for _ in range(rnd.randint(3,18)))+'\x1b[m\n' for _ in range(260000)))
     r=Run(EXE[t],['-e','sh','-c','read x; for i in 1 2 3 4 5; do cat big; done; exec probe DONE'],cfg,tag='speed-'+t); c=r.c; c.focus()
     # cwd is /tmp, so give the path
     r.stop(); p=os.path.abspath('big'); r=Run(EXE[t],['-e','sh','-c',f'read x; date +%s%N >$OUT/t0; for i in 1 2 3 4 5; do cat {p}; done; printf "\\033[6n"; read -n1 x 2>/dev/null; date +%s%N >$OUT/t1; exec sleep 9'],cfg,tag='speed-'+t); c=r.c; c.focus(); c.key(28)

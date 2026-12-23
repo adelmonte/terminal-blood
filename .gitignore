@@ -10,3 +10,4 @@ __pycache__/
 /tests/compare/tui.py
 /out/
 /packaging/*.tar.*
+/tests/compare/big
