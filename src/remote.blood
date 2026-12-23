@@ -1,0 +1,151 @@
+/// Remote control for programs running in the terminal (`terminal @ get-text`, like `kitty @`):
+/// each terminal process listens on a socket named in its windows' `TERMINAL_LISTEN_ON`.
+namespace terminal
+
+/// A `sockaddr_un` for a path.
+priv fn socket_address(path: str) -> Vec<u8> {
+    let addr: Vec<u8> = Vec.filled(110, 0)
+    addr[0] = 1
+    for i in 0..std.num.min(path.len(), 107) { addr[2 + i] = path.byte(i) }
+    addr
+}
+
+pub fn App.listen(mut a: App, mut errors: Vec<str>) needs { Machine } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = std.path.join(dir, "terminal-${Sys.getpid()}.sock")
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} }
+    // Close on exec, never waiting.
+    let fd = Sys.socket(1, 1 | 0x80800, 0)
+    let addr = socket_address(path)
+    if fd < 0 || Sys.bind(fd, addr, 110) != 0 {
+        errors.push("remote control: cannot listen on $path")
+        return
+    }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }
+        let _ = Sys.chmod(name, 0x180)
+    }
+    let _ = Sys.listen(fd, 16)
+    a.listener = fd
+    a.socket = path
+}
+
+pub fn App.accept_requests(mut a: App) needs { Machine } {
+    loop {
+        let fd = Sys.accept(a.listener, 0, 0, 0x80800)
+        if fd < 0 { return }
+        a.readings.push(Reading { fd, data: std.bytes.Bytes.new(), purpose: .Request })
+    }
+}
+
+/// Answers a request: a line of tab-separated words, the command, the window it is about (0: the
+/// active one) and its arguments.
+pub fn App.answer(mut a: App, fd: i32, line: [u8]) needs { Machine } {
+    let words = std.text.from_utf8_lossy(line).trim_end().split("\t")
+    let out = ""
+    if words.len() >= 2 {
+        let args: Vec<str> = []
+        for i in 2..words.len() { args.push(words[i].clone()) }
+        let window = std.num.parse_u64(words[1].clone()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let id = if window == 0 { a.active_id() } else { window.to_u32() }
+        out = match a.request(words[0].clone(), id, args) {
+            .Ok(text) => "ok\n$text",
+            .Err(e) => "error: $e\n",
+        }
+    }
+    a.write_to(fd, std.bytes.of_str(out))
+}
+
+priv fn App.request(mut a: App, command: str, id: u32, args: Vec<str>) -> Result<str, str> {
+    let .Some(i) = a.index(id) else { return .Err("no window with id $id") }
+    match command {
+        "get-text" => {
+            let extent = "screen"
+            for x in args {
+                if x.starts_with("--extent=") {
+                    extent = x[9..].clone()
+                } else if x != "--ansi" {
+                    return .Err("get-text: unknown option $x")
+                }
+            }
+            match extent {
+                "screen" => .Ok(a.panes[i].s.text(false)),
+                "all" => .Ok(a.panes[i].s.text(true)),
+                "selection" => .Ok(if a.panes[i].s.marked is .Some(_) { "${a.panes[i].s.selected_text()}\n" } else { "" }),
+                _ => .Err("get-text: unknown extent $extent (screen, all or selection)"),
+            }
+        },
+        "set-tab-title" => {
+            let title = std.text.join(args, " ").trim().clone()
+            if a.tab_index(a.panes[i].tab) is .Some(t) { a.tabs[t].title = if title.is_empty() { .None } else { .Some(title) } }
+            a.dirty = true
+            .Ok("")
+        },
+        _ => .Err("unknown command $command (see terminal @ --help)"),
+    }
+}
+
+const REMOTE_USAGE: str = """
+Usage: terminal @ COMMAND [OPTIONS]
+
+Commands, for the window the command runs in unless --match=id:N names one:
+  get-text [--extent=screen|all|selection]
+                        print the window's text (all: with the scrollback)
+  set-tab-title [TITLE] name the window's tab (no title: back to automatic)
+"""
+
+/// `terminal @ ...`: sends the request and prints the answer. Returns the exit status.
+pub fn remote_client(args: [str]) -> u8 needs { Machine } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(REMOTE_USAGE)
+        return 2
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        print_out(REMOTE_USAGE)
+        return 0
+    }
+    let .Some(socket) = std.sys.Env.var("TERMINAL_LISTEN_ON") else {
+        std.sys.Stdio.eprintln("terminal @: not running inside terminal (TERMINAL_LISTEN_ON is unset)")
+        return 1
+    }
+    let window = std.sys.Env.var("TERMINAL_WINDOW_ID") ?? "0"
+    let line = ""
+    for i in 1..args.len() {
+        let x = args[i].clone()
+        let id = if x.starts_with("--match=id:") { x[11..].clone() } else if x.starts_with("-m=id:") { x[6..].clone() } else { "" }
+        if x.starts_with("--match=id:") || x.starts_with("-m=id:") {
+            let _ = std.num.parse_u64(id) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("terminal @: bad window id $id")
+                    return 2
+                }
+            }
+            window = id
+        } else {
+            line.push("\t${x.replace("\t", " ").replace("\n", " ")}")
+        }
+    }
+    match ask(socket, "${args[0]}\t$window$line\n") {
+        .Ok(text) => { print_out(text); 0 },
+        .Err(e) => { std.sys.Stdio.eprintln("terminal @: $e"); 1 },
+    }
+}
+
+pub fn print_out(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) catch { std.sys.IoError { .. } => {} } }
+
+/// Sends one request line and returns the answer.
+priv fn ask(socket: str, line: str) -> Result<str, str> needs { Machine } {
+    let fd = Sys.socket(1, 1 | 0x80000, 0)
+    if fd < 0 || Sys.connect(fd, socket_address(socket), 110) != 0 { return .Err("$socket: no terminal is listening") }
+    let _: i64 = Sys.write(fd, std.bytes.of_str(line), line.len()) catch {
+        std.os.Errno { .. } => return .Err("the terminal did not take the request")
+    }
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    let data = std.bytes.Bytes.new()
+    while read_some(fd, 65536, mut buf, mut data) is .Data {}
+    let _ = Sys.close(fd)
+    let answer = std.text.from_utf8_lossy(data.view_of())
+    if answer.starts_with("ok\n") { return .Ok(answer[3..].clone()) }
+    let e = answer.trim_end().clone()
+    .Err(if e.starts_with("error: ") { e[7..].clone() } else { e })
+}

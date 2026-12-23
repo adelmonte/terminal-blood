@@ -1,0 +1,776 @@
+/// Kitty's drag and drop protocol (OSC 72) on top of Wayland drag and drop: drops onto a window
+/// are offered to its program, and programs can start drags of their own. Windows whose programs
+/// don't take drops paste dropped text and files, and selected text can be dragged out.
+namespace terminal
+
+/// Largest payload in one message, after base64 encoding.
+const CHUNK: u64 = 4096
+/// Most data a program may pre-send for a drag.
+const MAX_PRESENT: u64 = 64 << 20
+/// Pointer travel, in logical pixels, that makes a press a drag gesture.
+const DRAG_DISTANCE: f64 = 6.0
+const MAX_ICON: u32 = 1024
+const COPY: u32 = 1
+const NOWHERE: (u64, u64) = (std.u64.MAX, std.u64.MAX)
+
+pub struct Dnd {
+    /// Windows whose programs accept drops / offer drags, with their `i` keys.
+    accepting: Map<u32, str>
+    offering: Map<u32, str>
+    incoming: Option<Incoming> = .None
+    gesture: Option<Gesture> = .None
+    drag: Option<ProgramDrag> = .None
+    text_drag: Option<TextDrag> = .None
+}
+
+pub fn Dnd.new() -> Dnd { Dnd { accepting: Map.new(), offering: Map.new() } }
+
+/// A press on selected text that may become, or has become, a drag of it.
+struct TextDrag {
+    pane: u32
+    x: f64
+    y: f64
+    serial: u32
+    text: str
+    source: u64 = 0
+    icon: u64 = 0
+}
+
+/// A drag from elsewhere over the window.
+struct Incoming {
+    offer: u64
+    serial: u32
+    mimes: Vec<str>
+    actions: u32
+    x: f64
+    y: f64
+    /// The window under the drag, if its program takes drops.
+    pane: Option<u32> = .None
+    cell: (u64, u64) = NOWHERE
+    dropped: bool = false
+    op: u32 = 0
+    /// The window under the drag that pastes it, and the MIME type taken, when its program doesn't
+    /// take drops itself.
+    paste: Option<(u32, str)> = .None
+}
+
+/// A left button press that may become a drag.
+@derive(Copy)
+struct Gesture {
+    pane: u32
+    x: f64
+    y: f64
+    serial: u32
+    held: bool = true
+    sent: bool = false
+}
+
+struct Icon {
+    w: u32
+    h: u32
+    /// Premultiplied RGBA.
+    rgba: Vec<u8>
+}
+
+/// What arrives in chunks for one item, with the keys that came with the first.
+struct Chunks {
+    text: str = ""
+    format: i64 = 0
+    w: i64 = 0
+    h: i64 = 0
+    opacity: i64 = 0
+}
+
+/// A drag the program is setting up or running.
+struct ProgramDrag {
+    pane: u32
+    ops: u32
+    mime_text: str = ""
+    mimes: Vec<str>
+    mimes_done: bool = false
+    /// Base64 arriving per item (MIME index, or negative for images).
+    receiving: Map<i64, Chunks>
+    data: Map<i64, Vec<u8>>
+    icons: Vec<Icon>
+    /// Answers to data requests, arriving.
+    answers: Map<i64, str>
+    /// Data requests waiting for the program to answer.
+    waiting: Vec<(i64, i32)>
+    source: u64 = 0
+    icon: u64 = 0
+}
+
+/// The single letter keys of a message.
+struct Meta { keys: Map<u8, str> }
+
+pub fn Meta.parse(meta: str) -> Meta {
+    let keys: Map<u8, str> = Map.new()
+    for kv in meta.split(":") { if kv.len() >= 2 && kv.byte(1) == '=' { keys.insert(kv.byte(0), kv[2..].clone()) } }
+    Meta { keys }
+}
+
+pub fn Meta.int(m: Meta, k: u8) -> i64 {
+    let .Some(v) = m.keys.lookup(k) else { return 0 }
+    std.num.parse_i64(v) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+/// The MIME type to paste from a drop: file lists first, then text.
+pub fn paste_mime(mimes: Vec<str>) -> Option<str> {
+    if mimes.contains("text/uri-list") { return .Some("text/uri-list") }
+    for m in TEXT_MIMES { if mimes.contains(m) { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn shell_quote(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let fine = std.text.is_ascii_alnum(b) || b == '/' || b == '.' || b == '_' || b == '-' || b == '+' || b == ':' || b == ','
+            || b == '@' || b == '%' || b == '=' || b == '~'
+        if !fine { plain = false; break }
+    }
+    if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+/// A `text/uri-list` as shell words: local files as paths, the rest as URIs.
+pub fn uri_list_words(list: str) -> str {
+    let out: Vec<str> = []
+    for raw in list.split("\n") {
+        let l = raw.trim().clone()
+        if l.is_empty() || l.starts_with("#") { continue }
+        out.push(shell_quote(if l.starts_with("file://") { cwd_path(l) ?? "" } else { l }))
+    }
+    std.text.join(out, " ")
+}
+
+priv fn App.dnd_send(mut a: App, pane: u32, id: str, meta: str, payload: str) needs { Machine } {
+    let .Some(i) = a.index(pane) else { return }
+    let key = if id.is_empty() { "" } else { ":i=$id" }
+    let body = if payload.is_empty() { "" } else { ";$payload" }
+    a.panes[i].pty.out.push(std.bytes.of_str("\x1b]72;$meta$key$body\x1b\\"))
+}
+
+priv fn App.accept_id(a: App, pane: u32) -> str { a.dnd.accepting.lookup(pane) ?? "" }
+
+/// The window whose drag is running or being set up.
+priv fn App.drag_pane(a: App) -> Option<u32> {
+    if a.dnd.drag is .Some(d) { return .Some(d.pane) }
+    if a.dnd.gesture is .Some(g) { return .Some(g.pane) }
+    .None
+}
+
+/// Sends to the program whose drag this is.
+priv fn App.send_to_dragger(mut a: App, meta: str, payload: str) needs { Machine } {
+    let .Some(pane) = a.drag_pane() else { return }
+    let id = a.dnd.offering.lookup(pane) ?? ""
+    a.dnd_send(pane, id, meta, payload)
+}
+
+priv fn App.accept_mime(mut a: App, mime: Option<str>) needs { Machine } {
+    let .Some(inc) = a.dnd.incoming else { return }
+    a.win.c.send(inc.offer, 0, [.Uint(inc.serial), if mime is .Some(m) { .Text(m.clone()) } else { .NoText }])
+}
+
+priv fn App.set_drop_action(mut a: App, op: u32) needs { Machine } {
+    let .Some(inc) = a.dnd.incoming else { return }
+    a.win.c.send(inc.offer, 4, [.Uint(op & 3), .Uint(if op & 1 != 0 { 1 } else { op & 2 })])
+}
+
+/// Window `pane` closed.
+pub fn App.dnd_forget(mut a: App, pane: u32) needs { Machine } {
+    let _ = a.dnd.accepting.remove(pane)
+    let _ = a.dnd.offering.remove(pane)
+    if a.dnd.incoming is .Some(inc) {
+        let pasting = if inc.paste is .Some((p, _)) { p == pane } else { false }
+        if inc.pane == .Some(pane) || pasting {
+            let left = inc.clone()
+            if pasting { left.paste = .None } else { left.pane = .None }
+            a.dnd.incoming = .Some(left)
+            a.accept_mime(.None)
+        }
+    }
+    if a.dnd.gesture is .Some(g) && g.pane == pane { a.dnd.gesture = .None }
+    if a.dnd.drag is .Some(d) && d.pane == pane { a.end_drag() }
+    if a.dnd.text_drag is .Some(d) && d.pane == pane && d.source == 0 { a.dnd.text_drag = .None }
+}
+
+/// An OSC 72 message from window `pane`'s program.
+pub fn App.dnd_message(mut a: App, pane: u32, meta: str, payload: str) needs { Machine } {
+    let k = Meta.parse(meta)
+    let id = k.keys.lookup('i') ?? ""
+    let more = k.int('m') == 1
+    let ours = a.drag_pane()
+    let dragging = ours is .None || ours == .Some(pane)
+    let kind = k.keys.lookup('t') ?? "a"
+    match if kind.is_empty() { 'a' } else { kind.byte(0) } {
+        'a' => a.dnd.accepting.insert(pane, id),
+        'A' => { let _ = a.dnd.accepting.remove(pane) },
+        'q' => a.dnd_send(pane, id, "t=q", ""),
+        'm' => a.dnd_accept(pane, k.int('o'), payload),
+        'r' => {
+            if k.keys.contains('x') || k.keys.contains('Y') { a.dnd_request(pane, k) } else { a.dnd_finish(pane, k.int('o')) }
+        },
+        'o' => match k.int('x') {
+            1 => a.dnd.offering.insert(pane, id),
+            2 => {
+                let _ = a.dnd.offering.remove(pane)
+                if a.dnd.gesture is .Some(g) && g.pane == pane { a.dnd.gesture = .None }
+            },
+            _ => { if dragging { a.dnd_offer(pane, k.int('o'), payload, more) } },
+        },
+        'p' => { if dragging { a.dnd_present(k, payload, more) } },
+        'P' => { if dragging { if k.int('x') == -1 { a.dnd_start() } else { a.dnd_set_icon(k.int('x')) } } },
+        'e' => { if dragging { a.dnd_answer(k.int('y'), payload, more) } },
+        'E' => {
+            if !dragging { return }
+            if k.int('y') == -1 {
+                a.end_drag()
+                a.dnd.gesture = .None
+            } else {
+                a.fail_waiting(k.int('y'))
+            }
+        },
+        _ => {},
+    }
+}
+
+// Drops onto the windows
+
+pub fn App.dnd_enter(mut a: App, offer: u64, serial: u32, x: f64, y: f64) needs { Machine } {
+    let .Some(i) = a.offer(offer) else { return }
+    a.dnd.incoming = .Some(Incoming { offer, serial, mimes: a.offers[i].mimes.clone(), actions: 0, x, y })
+    a.accept_mime(.None)
+    a.dnd_motion(x, y)
+}
+
+priv fn App.dnd_position(a: App, pane: u32, x: f64, y: f64, actions: u32) -> str {
+    let (cx, cy) = a.cell_in(pane, x, y)
+    let (px, py) = a.px_in(pane, x, y)
+    let ops = if actions & 3 == 0 { 3 } else { actions & 3 }
+    "x=$cx:y=$cy:X=$px:Y=$py:o=$ops"
+}
+
+/// The drag moved: tells the window under it (if its program takes drops), and the one it left.
+pub fn App.dnd_motion(mut a: App, x: f64, y: f64) needs { Machine } {
+    let .Some(now) = a.dnd.incoming else { return }
+    if now.dropped { return }
+    let inc = now.clone()
+    inc.x = x
+    inc.y = y
+    if a.offer(inc.offer) is .Some(i) { inc.actions = a.offers[i].actions }
+    let under = a.pane_at((x * a.scale).to_f32(), (y * a.scale).to_f32())
+    let target: Option<u32> = .None
+    if under is .Some(p) && a.dnd.accepting.contains(p) { target = under }
+    let paste: Option<(u32, str)> = .None
+    if target is .None && inc.actions & COPY != 0 && under is .Some(p) {
+        // Text dragged out of a window isn't dropped back on it.
+        let own = if a.dnd.text_drag is .Some(d) { d.source != 0 && d.pane == p } else { false }
+        if !own && paste_mime(inc.mimes) is .Some(m) { paste = .Some((p, m)) }
+    }
+    let new_paste = paste != inc.paste
+    let first = target != inc.pane
+    let left = inc.pane
+    inc.paste = paste.clone()
+    inc.pane = target
+    if first {
+        inc.cell = NOWHERE
+        inc.op = 0
+    }
+    let cell = if target is .Some(p) { a.cell_in(p, x, y) } else { NOWHERE }
+    let same = cell == inc.cell
+    inc.cell = cell
+    let (mimes, actions) = (inc.mimes.clone(), inc.actions)
+    a.dnd.incoming = .Some(inc)
+    if first {
+        a.accept_mime(.None)
+        if left is .Some(old) { a.dnd_send(old, a.accept_id(old), "t=m:x=-1:y=-1:X=-1:Y=-1", "") }
+    }
+    if new_paste {
+        if paste is .Some((_, m)) {
+            a.set_drop_action(COPY)
+            a.accept_mime(.Some(m.clone()))
+        } else {
+            a.accept_mime(.None)
+        }
+    }
+    let .Some(pane) = target else { return }
+    if !first && same { return }
+    let pos = a.dnd_position(pane, x, y, actions)
+    a.dnd_send(pane, a.accept_id(pane), "t=m:$pos", if first { std.text.join(mimes, " ") } else { "" })
+}
+
+pub fn App.dnd_leave(mut a: App) needs { Machine } {
+    let .Some(inc) = a.dnd.incoming else { return }
+    if inc.dropped { return }
+    let (offer, pane) = (inc.offer, inc.pane)
+    a.dnd.incoming = .None
+    a.drop_offer(offer)
+    if pane is .Some(p) { a.dnd_send(p, a.accept_id(p), "t=m:x=-1:y=-1:X=-1:Y=-1", "") }
+}
+
+pub fn App.dnd_drop(mut a: App) needs { Machine } {
+    let .Some(now) = a.dnd.incoming else { return }
+    let inc = now.clone()
+    if inc.pane is .Some(pane) {
+        let pos = a.dnd_position(pane, inc.x, inc.y, inc.actions)
+        let mimes = std.text.join(inc.mimes, " ")
+        inc.dropped = true
+        a.dnd.incoming = .Some(inc)
+        a.dnd_send(pane, a.accept_id(pane), "t=M:$pos", mimes)
+        return
+    }
+    a.dnd.incoming = .None
+    if inc.paste is .Some((pane, mime)) {
+        a.receive(inc.offer, mime, .Dropped { offer: inc.offer, pane, uris: mime == "text/uri-list" })
+    } else {
+        a.drop_offer(inc.offer)
+    }
+}
+
+/// What was dropped on a window whose program doesn't take drops: pasted there.
+pub fn App.dropped(mut a: App, offer: u64, pane: u32, uris: bool, text: str) needs { Machine } {
+    a.win.c.send(offer, 3, [])
+    a.drop_offer(offer)
+    a.set_active_pane(pane)
+    let words = if uris { uri_list_words(text) } else { text.clone() }
+    if !words.is_empty() && a.active_id() == pane { a.paste(words) }
+}
+
+priv fn App.dnd_accept(mut a: App, pane: u32, op: i64, mimes: str) needs { Machine } {
+    let .Some(now) = a.dnd.incoming else { return }
+    if now.pane != .Some(pane) || now.dropped { return }
+    let inc = now.clone()
+    inc.op = (op & 3).to_u32()
+    let first: Option<str> = .None
+    if inc.op != 0 {
+        for m in mimes.split(" ") { if first is .None && !m.is_empty() { first = .Some(m.clone()) } }
+        if first is .None && !inc.mimes.is_empty() { first = .Some(inc.mimes[0].clone()) }
+    }
+    let ops = inc.op
+    a.dnd.incoming = .Some(inc)
+    a.set_drop_action(ops)
+    a.accept_mime(first)
+}
+
+priv fn App.dnd_request(mut a: App, pane: u32, k: Meta) needs { Machine } {
+    let index = k.int('x')
+    let id = a.accept_id(pane)
+    if k.keys.contains('y') || k.keys.contains('Y') {
+        a.dnd_send(pane, id, "t=R:x=$index", "EUNKNOWN:remote file transfer is not supported")
+        return
+    }
+    let error = ""
+    let offer: u64 = 0
+    let mime = ""
+    if a.dnd.incoming is .Some(inc) && inc.dropped && inc.pane == .Some(pane) {
+        offer = inc.offer
+        if index >= 1 && index.to_u64() <= inc.mimes.len() {
+            mime = inc.mimes[index.to_u64() - 1].clone()
+        } else {
+            error = "ENOENT:no such MIME type"
+        }
+        if a.dnd.drag is .Some(d) && d.source != 0 && d.pane == pane { error = "EPERM:the drag started in this window" }
+    } else {
+        error = "EPERM:no drop has happened"
+    }
+    if !error.is_empty() {
+        a.dnd_send(pane, id, "t=R:x=$index", error)
+        return
+    }
+    a.receive(offer, mime, .DropData { pane, index })
+}
+
+/// Dropped data for the program in `pane`, in chunks.
+pub fn App.drop_data(mut a: App, pane: u32, index: i64, data: [u8]) needs { Machine } {
+    let id = a.accept_id(pane)
+    let b64 = std.enc.base64_str(data, .Standard)
+    let at: u64 = 0
+    while at < b64.len() {
+        let end = std.num.min(at + CHUNK, b64.len())
+        a.dnd_send(pane, id, "t=r:x=$index:m=1", b64[at..end].clone())
+        at = end
+    }
+    a.dnd_send(pane, id, "t=r:x=$index:m=0", "")
+}
+
+priv fn App.dnd_finish(mut a: App, pane: u32, op: i64) needs { Machine } {
+    let .Some(inc) = a.dnd.incoming else { return }
+    if inc.pane != .Some(pane) { return }
+    let (offer, taken) = (inc.offer, inc.op != 0 && op != 0)
+    if taken {
+        a.set_drop_action((op & 3).to_u32())
+        a.win.c.send(offer, 3, [])
+    }
+    a.dnd.incoming = .None
+    a.drop_offer(offer)
+}
+
+// Drags started here
+
+/// A left press in window `pane`.
+pub fn App.dnd_press(mut a: App, pane: u32) needs { Machine } {
+    let running = if a.dnd.drag is .Some(d) { d.source != 0 } else { false }
+    if !a.dnd.offering.contains(pane) || running { return }
+    a.dnd.gesture = .Some(Gesture { pane, x: a.px, y: a.py, serial: a.serial })
+    a.dnd.drag = .None
+}
+
+pub fn App.dnd_release(mut a: App) needs { Machine } {
+    if a.dnd.gesture is .Some(g) { a.dnd.gesture = .Some(Gesture { held: false, ..g }) }
+    // A click on the selection that never became a drag clears it, as any other click does.
+    if a.dnd.text_drag is .Some(d) && d.source == 0 {
+        if a.index(d.pane) is .Some(i) { a.panes[i].s.mark(.None) }
+        a.dnd.text_drag = .None
+    }
+}
+
+/// A left press on window `pane`'s selection, which dragging carries out as text.
+pub fn App.text_drag_press(mut a: App, pane: u32) -> bool needs { Machine } {
+    if a.dnd.gesture is .Some(g) && g.held { return false }
+    if a.dnd.text_drag is .Some(d) && d.source != 0 { return false }
+    let .Some(i) = a.index(pane) else { return false }
+    let text = a.panes[i].s.selected_text()
+    if text.is_empty() { return false }
+    a.dnd.text_drag = .Some(TextDrag { pane, x: a.px, y: a.py, serial: a.serial, text })
+    true
+}
+
+/// Starts a Wayland drag; returns its source.
+priv fn App.start_drag(mut a: App, mimes: [str], actions: u32, icon: u64, serial: u32) -> u64 needs { Machine } {
+    let source = a.win.c.child(a.win.data_manager, 0, "wl_data_source", [.New])
+    for m in mimes { a.win.c.send(source, 0, [.Text(m.clone())]) }
+    a.win.c.send(source, 2, [.Uint(actions)])
+    a.win.c.send(a.win.data_device, 0, [.Obj(source), .Obj(a.win.surface), .Obj(icon), .Uint(serial)])
+    source
+}
+
+priv fn App.text_drag_start(mut a: App) needs { Machine } {
+    let .Some(now) = a.dnd.text_drag else { return }
+    if a.win.data_device == 0 {
+        a.dnd.text_drag = .None
+        return
+    }
+    let d = now.clone()
+    let label = ""
+    for l in d.text.split("\n") { if label.is_empty() { label = l.trim().clone() } }
+    label = fit(label, 48).0
+    let icon = a.text_icon(label, 1.0, 900)
+    d.icon = a.icon_surface(icon, 0)
+    d.source = a.start_drag(TEXT_MIMES, COPY, d.icon, d.serial)
+    a.show_icon(d.icon, icon)
+    a.dnd.text_drag = .Some(d)
+}
+
+pub fn App.dnd_pointer_motion(mut a: App) needs { Machine } {
+    if a.dnd.text_drag is .Some(d) && d.source == 0 && std.f64.hypot(a.px - d.x, a.py - d.y) >= DRAG_DISTANCE { a.text_drag_start() }
+    let .Some(g) = a.dnd.gesture else { return }
+    if !g.held || g.sent || std.f64.hypot(a.px - g.x, a.py - g.y) < DRAG_DISTANCE { return }
+    a.dnd.gesture = .Some(Gesture { sent: true, ..g })
+    let (cx, cy) = a.cell_in(g.pane, g.x, g.y)
+    let (px, py) = a.px_in(g.pane, g.x, g.y)
+    a.dnd_send(g.pane, a.dnd.offering.lookup(g.pane) ?? "", "t=o:x=$cx:y=$cy:X=$px:Y=$py", "")
+}
+
+/// Forgets the program's drag.
+priv fn App.end_drag(mut a: App) needs { Machine } {
+    let .Some(now) = a.dnd.drag else { return }
+    let d = now.clone()
+    a.dnd.drag = .None
+    for (_, fd) in d.waiting { let _ = Sys.close(fd) }
+    if d.source != 0 { a.win.c.end(d.source, 1) }
+    if d.icon != 0 { a.win.c.end(d.icon, 0) }
+}
+
+priv fn App.drag_error(mut a: App, error: str) needs { Machine } {
+    a.send_to_dragger("t=E", error)
+    a.end_drag()
+}
+
+priv fn App.dnd_offer(mut a: App, pane: u32, ops: i64, payload: str, more: bool) needs { Machine } {
+    let fresh = if a.dnd.drag is .Some(d) { d.mimes_done } else { true }
+    if fresh { a.end_drag() }
+    let d = std.mem.replace(mut a.dnd.drag, .None) ?? ProgramDrag {
+        pane, ops: (ops & 3).to_u32(), mimes: [], receiving: Map.new(), data: Map.new(), icons: [], answers: Map.new(), waiting: [],
+    }
+    d.mime_text.push(payload)
+    let long = d.mime_text.len() > CHUNK * 16
+    if !more {
+        for m in d.mime_text.split(" ") { if !m.is_empty() { d.mimes.push(m.clone()) } }
+        d.mimes_done = true
+    }
+    a.dnd.drag = .Some(d)
+    if long {
+        a.drag_error("EFBIG:too many MIME types")
+    } else if !more {
+        let held = if a.dnd.gesture is .Some(g) { g.held && g.pane == pane } else { false }
+        if !held { a.drag_error("EPERM:the drag gesture has ended") }
+    }
+}
+
+priv fn App.dnd_present(mut a: App, k: Meta, payload: str, more: bool) needs { Machine } {
+    let .Some(d) = std.mem.replace(mut a.dnd.drag, .None) else { return }
+    let index = k.int('x')
+    let total = payload.len()
+    d.data.for_each { _, v => total += v.len() }
+    d.receiving.for_each { _, v => total += v.text.len() }
+    let item = d.receiving.remove(index) ?? Chunks { format: k.int('y'), w: k.int('X'), h: k.int('Y'), opacity: k.int('o') }
+    item.text.push(payload)
+    let done = !more && payload.is_empty()
+    if !done { d.receiving.insert(index, item.clone()) }
+    a.dnd.drag = .Some(d)
+    if total > MAX_PRESENT {
+        a.drag_error("EFBIG:too much data")
+        return
+    }
+    if !done { return }
+    let .Some(bytes) = decode64(item.text) else {
+        a.drag_error("EINVAL:bad base64")
+        return
+    }
+    let icon: Option<Icon> = .None
+    if index < 0 {
+        match a.decode_icon(item, bytes) {
+            .Ok(i) => { icon = .Some(i) },
+            .Err(e) => {
+                a.drag_error(e)
+                return
+            },
+        }
+    }
+    let .Some(d) = std.mem.replace(mut a.dnd.drag, .None) else { return }
+    if icon is .Some(i) { d.icons.push(i.clone()) } else { d.data.insert(index, bytes) }
+    a.dnd.drag = .Some(d)
+}
+
+priv fn App.decode_icon(mut a: App, c: Chunks, bytes: Vec<u8>) -> Result<Icon, str> needs { Machine } {
+    let w = std.num.clamp(c.w, 0, 65536).to_u32()
+    let h = std.num.clamp(c.h, 0, 65536).to_u32()
+    let icon = match c.format {
+        24 | 32 => {
+            let depth: u64 = if c.format == 24 { 3 } else { 4 }
+            if w == 0 || h == 0 || bytes.len() != w.to_u64() * h.to_u64() * depth { return .Err("EINVAL:image data does not match its size") }
+            let rgba = if depth == 3 { rgb_to_rgba(bytes) } else { bytes.clone() }
+            premultiply(mut rgba)
+            Icon { w, h, rgba }
+        },
+        100 => {
+            let .Some(p) = decode_image(bytes) else { return .Err("EINVAL:not a readable image") }
+            Icon { w: p.w, h: p.h, rgba: p.data.clone() }
+        },
+        0 => {
+            let scale = if w > 0 && h > 0 { w.to_f32() / h.to_f32() } else { 1.0 }
+            a.text_icon(std.text.from_utf8_lossy(bytes), scale, std.num.clamp(c.opacity, 0, 1024).to_u32())
+        },
+        _ => return .Err("EINVAL:unknown image format"),
+    }
+    if icon.w > MAX_ICON || icon.h > MAX_ICON || icon.w == 0 || icon.h == 0 { return .Err("EFBIG:image too large") }
+    .Ok(icon)
+}
+
+/// Renders text for a drag icon, at `size` times the font size, on the background color at
+/// `opacity`/1024.
+priv fn App.text_icon(mut a: App, text: str, size: f32, opacity: u32) -> Icon needs { Machine } {
+    let scale = fclamp(size, 0.25, 8.0) / a.scale.to_f32()
+    let m = a.fonts.metrics
+    let (cw, ch) = (m.cell_w.to_f32() * scale, m.cell_h.to_f32() * scale)
+    let cells = std.num.max(text_width(text), 1)
+    let w = fclamp(std.f32.ceil(cells.to_f32() * cw), 1.0, 1024.0).to_u32()
+    let h = fclamp(std.f32.ceil(ch), 1.0, 1024.0).to_u32()
+    let t = a.panes[a.active()].s.t
+    let (bg, fg) = (t.palette_color(.Background), t.palette_color(.Foreground))
+    let alpha = opacity * 255 / 1024
+    let back: [u8; 4] = [
+        (bg.r.to_u32() * alpha / 255).to_u8(), (bg.g.to_u32() * alpha / 255).to_u8(), (bg.b.to_u32() * alpha / 255).to_u8(), alpha.to_u8(),
+    ]
+    let ink: [u8; 4] = [fg.r, fg.g, fg.b, 255]
+    let rgba: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for _ in 0..w * h { for b in back { rgba.push(b) } }
+    let baseline = (m.baseline.to_f32() * scale).to_i32()
+    let pen: f32 = 0.0
+    for c in text.chars() {
+        let width = char_width(c)
+        if width == 0 || c < 0x20 { continue }
+        let key = a.fonts.glyph(c, 0)
+        let glyph: Option<GlyphImage> = if key is .Some(k) { a.fonts.rasterize(k, width, scale) } else { .None }
+        if glyph is .Some(g) {
+            let (ox, oy) = (pen.to_i32() + g.left, baseline - g.top)
+            for gy in 0..g.height {
+                for gx in 0..g.width {
+                    let (x, y) = (ox + gx.to_i32(), oy + gy.to_i32())
+                    if x < 0 || y < 0 || x >= w.to_i32() || y >= h.to_i32() { continue }
+                    let from = ((gy * g.width + gx) * 4).to_u64()
+                    let cover = g.data[from + 3].to_u32()
+                    let to = ((y.to_u32() * w + x.to_u32()) * 4).to_u64()
+                    for i in 0..4 {
+                        let src = if g.color { g.data[from + i].to_u32() } else { ink[i].to_u32() * cover / 255 }
+                        rgba[to + i] = std.num.min(src + rgba[to + i].to_u32() * (255 - cover) / 255, 255).to_u8()
+                    }
+                }
+            }
+        }
+        pen += width.to_f32() * cw
+    }
+    Icon { w, h, rgba }
+}
+
+priv fn App.dnd_start(mut a: App) needs { Machine } {
+    let held: Option<u32> = .None
+    if a.dnd.gesture is .Some(g) && g.held { held = .Some(g.serial) }
+    let .Some(serial) = held else {
+        a.drag_error("EPERM:the drag gesture has ended")
+        return
+    }
+    let ready = if a.dnd.drag is .Some(d) { d.mimes_done && d.source == 0 } else { false }
+    if !ready {
+        a.drag_error("EINVAL:no drag offer")
+        return
+    }
+    if a.win.data_manager == 0 || a.win.data_device == 0 {
+        a.drag_error("EIO:no data device")
+        return
+    }
+    let .Some(d) = std.mem.replace(mut a.dnd.drag, .None) else { return }
+    if !d.icons.is_empty() { d.icon = a.icon_surface(d.icons[0], 0) }
+    d.source = a.start_drag(d.mimes, if d.ops == 0 { COPY } else { d.ops }, d.icon, serial)
+    if !d.icons.is_empty() { a.show_icon(d.icon, d.icons[0]) }
+    a.dnd.drag = .Some(d)
+    a.send_to_dragger("t=E", "OK")
+}
+
+/// A surface for a drag icon.
+priv fn App.icon_surface(mut a: App, icon: Icon, old: u64) -> u64 needs { Machine } {
+    if old != 0 { old } else { a.win.c.child(a.win.compositor, 0, "wl_surface", [.New]) }
+}
+
+/// Draws an icon on its surface.
+priv fn App.show_icon(mut a: App, surface: u64, icon: Icon) needs { Machine } {
+    let (w, h) = (icon.w.to_i32(), icon.h.to_i32())
+    let fd = Sys.memfd(c"terminal-drag", 1)
+    if fd < 0 { return }
+    let px: Vec<u8> = Vec.with_capacity(icon.rgba.len())
+    let i: u64 = 0
+    while i + 3 < icon.rgba.len() {
+        px.push(icon.rgba[i + 2])
+        px.push(icon.rgba[i + 1])
+        px.push(icon.rgba[i])
+        px.push(icon.rgba[i + 3])
+        i += 4
+    }
+    let at: u64 = 0
+    while at < px.len() {
+        let n: i64 = Sys.write(fd, px[at..], px.len() - at) catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    let pool = a.win.c.child(a.win.shm, 0, "wl_shm_pool", [.New, .Int(fd), .Int(w * h * 4)])
+    let buffer = a.win.c.child(pool, 0, "wl_buffer", [.New, .Int(0), .Int(w), .Int(h), .Int(w * 4), .Uint(0)])
+    a.win.c.end(pool, 1)
+    a.win.c.send(surface, 1, [.Obj(buffer), .Int(0), .Int(0)])
+    a.win.c.send(surface, 9, [.Int(0), .Int(0), .Int(w), .Int(h)])
+    a.win.c.send(surface, 6, [])
+    let _ = Wl.flush(a.win.c.display)
+    let _ = Sys.close(fd)
+}
+
+priv fn App.dnd_set_icon(mut a: App, index: i64) needs { Machine } {
+    let .Some(d) = a.dnd.drag else { return }
+    if d.source == 0 || d.icon == 0 { return }
+    let surface = d.icon
+    if index >= 0 && index.to_u64() < d.icons.len() {
+        a.show_icon(surface, d.icons[index.to_u64()].clone())
+    } else {
+        a.win.c.send(surface, 1, [.Obj(0), .Int(0), .Int(0)])
+        a.win.c.send(surface, 6, [])
+    }
+}
+
+/// The descriptors waiting for item `index`.
+priv fn App.take_waiting(mut a: App, index: i64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let .Some(d) = std.mem.replace(mut a.dnd.drag, .None) else { return out }
+    let keep: Vec<(i64, i32)> = []
+    for (i, fd) in d.waiting { if i == index { out.push(fd) } else { keep.push((i, fd)) } }
+    d.waiting = keep
+    let _ = d.answers.remove(index)
+    a.dnd.drag = .Some(d)
+    out
+}
+
+priv fn App.fail_waiting(mut a: App, index: i64) needs { Machine } { for fd in a.take_waiting(index) { let _ = Sys.close(fd) } }
+
+priv fn App.dnd_answer(mut a: App, index: i64, payload: str, more: bool) needs { Machine } {
+    let .Some(d) = std.mem.replace(mut a.dnd.drag, .None) else { return }
+    let text = d.answers.remove(index) ?? ""
+    text.push(payload)
+    let done = !more && payload.is_empty()
+    let data: Vec<u8> = []
+    if done {
+        data = decode64(text) ?? []
+        d.data.insert(index, data.clone())
+    } else {
+        d.answers.insert(index, text)
+    }
+    a.dnd.drag = .Some(d)
+    if done { for fd in a.take_waiting(index) { a.write_to(fd, data) } }
+}
+
+/// A drop target wants data from our drag. False if the source is not a drag.
+pub fn App.drag_send(mut a: App, source: u64, mime: str, fd: i32) -> bool needs { Machine } {
+    if a.dnd.text_drag is .Some(d) && d.source == source {
+        a.write_to(fd, std.bytes.of_str(d.text.clone()))
+        return true
+    }
+    let .Some(d) = a.dnd.drag else { return false }
+    if d.source != source { return false }
+    let .Some(i) = index_of_text(d.mimes, mime) else { return false }
+    let index = i.to_i64()
+    if d.data.lookup(index) is .Some(data) {
+        a.write_to(fd, data)
+        return true
+    }
+    let first = true
+    for w in d.waiting { if w.0 == index { first = false } }
+    let .Some(d) = std.mem.replace(mut a.dnd.drag, .None) else { return false }
+    d.waiting.push((index, fd))
+    a.dnd.drag = .Some(d)
+    if first { a.send_to_dragger("t=e:x=5:y=$index", "") }
+    true
+}
+
+priv fn index_of_text(all: [str], one: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i] == one { return .Some(i) } }
+    .None
+}
+
+/// What happens to a drag of ours.
+pub fn App.drag_event(mut a: App, e: WlEvent) needs { Machine } {
+    if a.dnd.text_drag is .Some(d) && d.source == e.target && d.source != 0 {
+        if e.op == 2 || e.op == 4 {
+            let icon = d.icon
+            a.dnd.text_drag = .None
+            a.win.c.end(e.target, 1)
+            a.win.c.end(icon, 0)
+        }
+        return
+    }
+    let .Some(d) = a.dnd.drag else {
+        // A clipboard we replaced.
+        if e.op == 2 { a.win.c.end(e.target, 1) }
+        return
+    }
+    if d.source != e.target {
+        if e.op == 2 { a.win.c.end(e.target, 1) }
+        return
+    }
+    match e.op {
+        0 => { if e.text(0) is .Some(m) && index_of_text(d.mimes, m) is .Some(i) { a.send_to_dragger("t=e:x=1:y=$i", "") } },
+        3 => a.send_to_dragger("t=e:x=3", ""),
+        5 => a.send_to_dragger("t=e:x=2:o=${e.uint(0) & 3}", ""),
+        2 | 4 => {
+            a.send_to_dragger(if e.op == 2 { "t=e:x=4:y=1" } else { "t=e:x=4:y=0" }, "")
+            a.end_drag()
+            a.dnd.gesture = .None
+        },
+        _ => {},
+    }
+}

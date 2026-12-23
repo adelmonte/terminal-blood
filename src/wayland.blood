@@ -1,0 +1,305 @@
+/// The Wayland connection: libwayland's client, called directly. Requests are numbered as in the
+/// protocol files, and events are queued as they arrive and taken in batches.
+namespace terminal
+
+pub extern service Wl {
+    fn connect(name: u64) -> u64 = "wl_display_connect"
+    fn disconnect(d: u64) = "wl_display_disconnect"
+    fn get_fd(d: u64) -> i32 = "wl_display_get_fd"
+    fn roundtrip(d: u64) -> i32 = "wl_display_roundtrip"
+    fn dispatch_pending(d: u64) -> i32 = "wl_display_dispatch_pending"
+    fn prepare_read(d: u64) -> i32 = "wl_display_prepare_read"
+    fn read_events(d: u64) -> i32 = "wl_display_read_events"
+    fn cancel_read(d: u64) = "wl_display_cancel_read"
+    fn flush(d: u64) -> i32 = "wl_display_flush"
+    fn get_error(d: u64) -> i32 = "wl_display_get_error"
+    fn marshal(proxy: u64, op: u32, interface: u64, version: u32, flags: u32, args: u64) -> u64 = "wl_proxy_marshal_array_flags"
+    fn destroy(proxy: u64) = "wl_proxy_destroy"
+    fn version(proxy: u64) -> u32 = "wl_proxy_get_version"
+    fn add_dispatcher(proxy: u64, f: std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>, data: u64, user: u64) -> i32 = "wl_proxy_add_dispatcher"
+    fn egl_window(surface: u64, w: i32, h: i32) -> u64 = "wl_egl_window_create"
+    fn egl_window_resize(window: u64, w: i32, h: i32, dx: i32, dy: i32) = "wl_egl_window_resize"
+    fn egl_window_destroy(window: u64) = "wl_egl_window_destroy"
+    @c_symbol("terminal_wl_event")
+    fn event_address() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>
+}
+
+/// Libwayland calls this for every event. It copies the event to the queue at `queue`: a buffer's
+/// address, its length and its capacity.
+@c_fn("terminal_wl_event")
+pub fn wl_event(queue: u64, target: u64, op: u32, message: u64, args: u64) -> i32 {
+    provide { Wl, Sys, std.Unsafe } {
+        let start = peek<u64>(queue + 8)
+        queue_word(queue, 0)
+        queue_word(queue, target)
+        queue_word(queue, op.to_u64())
+        let sig = peek<u64>(message + 8)
+        let arg = args
+        loop {
+            let c = peek<u8>(sig)
+            sig += 1
+            if c == 0 { break }
+            if c == '?' || (c >= '0' && c <= '9') { continue }
+            match c {
+                's' => {
+                    let p = peek<u64>(arg)
+                    if p == 0 {
+                        queue_word(queue, 0)
+                    } else {
+                        // A length of n is stored as n + 1, so that nothing is 0.
+                        let n = Sys.strlen(p)
+                        queue_word(queue, n + 1)
+                        queue_bytes(queue, p, n)
+                    }
+                },
+                'a' => {
+                    let p = peek<u64>(arg)
+                    let n = peek<u64>(p)
+                    queue_word(queue, n + 1)
+                    queue_bytes(queue, peek<u64>(p + 16), n)
+                },
+                'n' => {
+                    let p = peek<u64>(arg)
+                    let _ = Wl.add_dispatcher(p, Wl.event_address(), queue, 0)
+                    queue_word(queue, p)
+                },
+                'o' => queue_word(queue, peek<u64>(arg)),
+                _ => queue_word(queue, peek<u32>(arg).to_u64()),
+            }
+            arg += 8
+        }
+        poke<u64>(peek<u64>(queue) + start, peek<u64>(queue + 8) - start)
+        0
+    }
+}
+
+fn queue_room(queue: u64, n: u64) -> u64 needs { Sys, std.Unsafe } {
+    let len = peek<u64>(queue + 8)
+    let cap = peek<u64>(queue + 16)
+    if len + n > cap {
+        while cap < len + n { cap = std.num.max(cap * 2, 4096) }
+        poke<u64>(queue, Sys.realloc(peek<u64>(queue), cap))
+        poke<u64>(queue + 16, cap)
+    }
+    poke<u64>(queue + 8, len + n)
+    peek<u64>(queue) + len
+}
+
+fn queue_word(queue: u64, w: u64) needs { Sys, std.Unsafe } { poke<u64>(queue_room(queue, 8), w) }
+
+fn queue_bytes(queue: u64, from: u64, n: u64) needs { Sys, std.Unsafe } {
+    let to = queue_room(queue, (n + 7) / 8 * 8)
+    for i in 0..n { poke<u8>(to + i, peek<u8>(from + i)) }
+}
+
+/// An event, with its arguments still packed.
+pub struct WlEvent {
+    pub target: u64
+    pub op: u64
+    words: Vec<u64>
+}
+
+/// A number, or an object.
+pub fn WlEvent.word(e: WlEvent, i: u64) -> u64 { if i < e.words.len() { e.words[i] } else { 0 } }
+
+pub fn WlEvent.uint(e: WlEvent, i: u64) -> u32 { (e.word(i) & 0xffff_ffff).to_u32() }
+
+pub fn WlEvent.int(e: WlEvent, i: u64) -> i32 {
+    let v = (e.word(i) & 0xffff_ffff).to_i64()
+    (if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_i32()
+}
+
+/// A 24.8 fixed point number.
+pub fn WlEvent.fixed(e: WlEvent, i: u64) -> f64 { e.int(i).to_f64() / 256.0 }
+
+/// The bytes of a string or array that starts at word `i`; strings and arrays come last or alone,
+/// apart from what `after` skips.
+pub fn WlEvent.bytes(e: WlEvent, i: u64) -> Option<Vec<u8>> {
+    let n = e.word(i)
+    if n == 0 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for k in 0..n - 1 { out.push(((e.word(i + 1 + k / 8) >> (k % 8 * 8)) & 0xff).to_u8()) }
+    .Some(out)
+}
+
+pub fn WlEvent.text(e: WlEvent, i: u64) -> Option<str> {
+    let .Some(b) = e.bytes(i) else { return .None }
+    .Some(std.text.from_utf8_lossy(b))
+}
+
+/// The word after the string or array that starts at word `i`.
+pub fn WlEvent.after(e: WlEvent, i: u64) -> u64 {
+    let n = e.word(i)
+    if n == 0 { i + 1 } else { i + 1 + (n - 1 + 7) / 8 }
+}
+
+/// An argument of a request.
+pub enum Arg {
+    Uint(u32),
+    Int(i32),
+    /// An object, or 0 for none.
+    Obj(u64),
+    /// The object the request creates.
+    New,
+    Text(str),
+    /// A string that may be missing.
+    NoText,
+}
+
+/// The protocols that libwayland doesn't know: requests, then events, with their arguments.
+const PROTOCOLS: str = """
+xdg_wm_base 6|destroy,create_positioner:n,get_xdg_surface:no,pong:u|ping:u
+xdg_surface 6|destroy,get_toplevel:n,get_popup:n?oo,set_window_geometry:iiii,ack_configure:u|configure:u
+xdg_toplevel 6|destroy,set_parent:?o,set_title:s,set_app_id:s,show_window_menu:ouii,move:ou,resize:ouu,set_max_size:ii,set_min_size:ii,set_maximized,unset_maximized,set_fullscreen:?o,unset_fullscreen,set_minimized|configure:iia,close,configure_bounds:ii,wm_capabilities:a
+zxdg_decoration_manager_v1 1|destroy,get_toplevel_decoration:no|
+zxdg_toplevel_decoration_v1 1|destroy,set_mode:u,unset_mode|configure:u
+wp_fractional_scale_manager_v1 1|destroy,get_fractional_scale:no|
+wp_fractional_scale_v1 1|destroy|preferred_scale:u
+wp_viewporter 1|destroy,get_viewport:no|
+wp_viewport 1|destroy,set_source:ffff,set_destination:ii|
+wp_cursor_shape_manager_v1 1|destroy,get_pointer:no,get_tablet_tool_v2:no|
+wp_cursor_shape_device_v1 1|destroy,set_shape:uu|
+xdg_activation_v1 1|destroy,get_activation_token:n,activate:so|
+"""
+
+/// Builds the `wl_message` array for a list of requests or events.
+priv fn c_messages(list: str, types: u64) -> (u64, u64) needs { Sys, std.Unsafe } {
+    if list.is_empty() { return (0, 0) }
+    let items = list.split(",")
+    let p = Sys.calloc(items.len(), 24)
+    let i: u64 = 0
+    for m in items {
+        let colon = m.find(":") catch { NotFound { .. } => m.len() }
+        let sig = if colon < m.len() { m[colon + 1..].clone() } else { "" }
+        poke<u64>(p + i * 24, c_text(m[..colon].clone()))
+        poke<u64>(p + i * 24 + 8, c_text(sig))
+        poke<u64>(p + i * 24 + 16, types)
+        i += 1
+    }
+    (p, items.len())
+}
+
+pub struct Global { pub number: u32, pub interface: str, pub version: u32 }
+
+pub struct Connection {
+    pub display: u64
+    queue: u64
+    registry: u64
+    interfaces: Map<str, u64>
+    pub globals: Vec<Global>
+}
+
+pub fn Connection.open() -> Option<Connection> needs { Wl, Sys, std.Unsafe } {
+    let display = Wl.connect(0)
+    if display == 0 { return .None }
+    let c = Connection { display, queue: Sys.calloc(3, 8), registry: 0, interfaces: Map.new(), globals: [] }
+    let types = Sys.calloc(16, 8)
+    for line in PROTOCOLS.trim().split("\n") {
+        let parts = line.split("|")
+        let space = parts[0].find(" ") catch { NotFound { .. } => continue }
+        let name = parts[0][..space].clone()
+        let p = Sys.calloc(1, 40)
+        poke<u64>(p, c_text(name))
+        poke<u32>(p + 8, (parts[0].byte(space + 1) - '0').to_u32())
+        let (requests, n) = c_messages(parts[1], types)
+        poke<u32>(p + 12, n.to_u32())
+        poke<u64>(p + 16, requests)
+        let (events, n) = c_messages(parts[2], types)
+        poke<u32>(p + 24, n.to_u32())
+        poke<u64>(p + 32, events)
+        c.interfaces.insert(name, p)
+    }
+    c.registry = c.make(display, 1, "wl_registry", 1, [.New])
+    let _ = Wl.roundtrip(display)
+    for e in c.take() {
+        if e.target != c.registry || e.op != 0 { continue }
+        let name = e.text(1) ?? ""
+        c.globals.push(Global { number: e.uint(0), interface: name, version: e.uint(e.after(1)) })
+    }
+    .Some(c)
+}
+
+/// The C description of an interface: ours, or one that libwayland exports.
+priv fn Connection.interface(mut c: Connection, name: str) -> u64 needs { Sys } {
+    if c.interfaces.lookup(name) is .Some(p) { return p }
+    let p: u64 = 0
+    provide { std.mem.Arena } {
+        let symbol = std.ffi.CStr.from_str("${name}_interface") catch { std.Malformed { .. } => return 0 }
+        p = Sys.dlsym(0, symbol)
+    }
+    c.interfaces.insert(name.clone(), p)
+    p
+}
+
+priv fn marshal(proxy: u64, op: u32, interface: u64, version: u32, flags: u32, args: [Arg]) -> u64 needs { Wl, Sys, std.Unsafe } {
+    let p = Sys.calloc(args.len() + 1, 8)
+    let texts: Vec<u64> = []
+    let i: u64 = 0
+    for a in args {
+        match a {
+            .Uint(v) => poke<u32>(p + i, v),
+            .Int(v) => poke<i32>(p + i, v),
+            .Obj(o) => poke<u64>(p + i, o),
+            .New | .NoText => {},
+            .Text(s) => {
+                let t = c_text(s)
+                texts.push(t)
+                poke<u64>(p + i, t)
+            },
+        }
+        i += 8
+    }
+    let made = Wl.marshal(proxy, op, interface, version, flags, p)
+    for t in texts { Sys.free(t) }
+    Sys.free(p)
+    made
+}
+
+/// Sends a request.
+pub fn Connection.send(c: Connection, proxy: u64, op: u32, args: [Arg]) needs { Wl, Sys, std.Unsafe } {
+    if proxy != 0 { let _ = marshal(proxy, op, 0, Wl.version(proxy), 0, args) }
+}
+
+/// Sends a request that destroys its object.
+pub fn Connection.end(c: Connection, proxy: u64, op: u32) needs { Wl, Sys, std.Unsafe } {
+    if proxy != 0 { let _ = marshal(proxy, op, 0, Wl.version(proxy), 1, []) }
+}
+
+/// Sends a request that creates an object; `args` has a `New` for it.
+pub fn Connection.make(mut c: Connection, proxy: u64, op: u32, interface: str, version: u32, args: [Arg]) -> u64 needs { Wl, Sys, std.Unsafe } {
+    let made = marshal(proxy, op, c.interface(interface), version, 0, args)
+    if made != 0 { let _ = Wl.add_dispatcher(made, Wl.event_address(), c.queue, 0) }
+    made
+}
+
+/// An object made by one of the compositor's own, with its version.
+pub fn Connection.child(mut c: Connection, proxy: u64, op: u32, interface: str, args: [Arg]) -> u64 needs { Wl, Sys, std.Unsafe } {
+    if proxy == 0 { 0 } else { c.make(proxy, op, interface, Wl.version(proxy), args) }
+}
+
+/// Binds a global, at most at version `max`; 0 if the compositor doesn't have it.
+pub fn Connection.bind(mut c: Connection, name: str, max: u32) -> u64 needs { Wl, Sys, std.Unsafe } {
+    let found: Option<(u32, u32)> = .None
+    for g in c.globals { if g.interface == name { found = .Some((g.number, std.num.min(g.version, max))) } }
+    let .Some((number, version)) = found else { return 0 }
+    c.make(c.registry, 0, name, version, [.Uint(number), .Text(name.clone()), .Uint(version), .New])
+}
+
+/// The events that have arrived.
+pub fn Connection.take(c: Connection) -> Vec<WlEvent> needs { Sys, std.Unsafe } {
+    let out: Vec<WlEvent> = []
+    let base = peek<u64>(c.queue)
+    let len = peek<u64>(c.queue + 8)
+    let at: u64 = 0
+    while at < len {
+        let size = peek<u64>(base + at)
+        let e = WlEvent { target: peek<u64>(base + at + 8), op: peek<u64>(base + at + 16), words: [] }
+        for i in 3..size / 8 { e.words.push(peek<u64>(base + at + i * 8)) }
+        out.push(e)
+        at += size
+    }
+    poke<u64>(c.queue + 8, 0)
+    out
+}
+
+pub fn Connection.failed(c: Connection) -> bool needs { Wl } { Wl.get_error(c.display) != 0 }

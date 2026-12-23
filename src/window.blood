@@ -1,0 +1,115 @@
+/// The window and the compositor's objects around it.
+namespace terminal
+
+/// Cursor shapes, as numbered in the cursor-shape protocol.
+pub const CURSOR_DEFAULT: u32 = 1
+pub const CURSOR_POINTER: u32 = 4
+pub const CURSOR_TEXT: u32 = 9
+pub const CURSOR_EW: u32 = 26
+pub const CURSOR_NS: u32 = 27
+
+pub struct Window {
+    pub c: Connection
+    pub compositor: u64
+    pub shm: u64
+    pub shell: u64
+    pub seat: u64
+    pub data_manager: u64
+    pub data_device: u64 = 0
+    pub keyboard: u64 = 0
+    pub pointer: u64 = 0
+    shapes: u64
+    shape_device: u64 = 0
+    viewporter: u64
+    pub viewport: u64 = 0
+    pub fractional: u64 = 0
+    pub surface: u64
+    pub role: u64
+    pub toplevel: u64
+    egl: u64
+    pub frame: u64 = 0
+    /// The serial of the pointer's entry, for its shape.
+    pub entered: u32 = 0
+}
+
+pub fn Window.open(app_id: str, title: str, w: u32, h: u32, token: str) -> Window needs { Wl, Sys, std.Unsafe } fails { Failure } {
+    let .Some(c) = Connection.open() else { fail Failure { message: "cannot connect to the Wayland compositor" } }
+    let compositor = c.bind("wl_compositor", 6)
+    let shell = c.bind("xdg_wm_base", 6)
+    let shm = c.bind("wl_shm", 1)
+    if compositor == 0 { fail Failure { message: "the compositor has no wl_compositor" } }
+    if shell == 0 { fail Failure { message: "the compositor has no xdg_wm_base" } }
+    if shm == 0 { fail Failure { message: "the compositor has no wl_shm" } }
+    let seat = c.bind("wl_seat", 8)
+    let manager = c.bind("wl_data_device_manager", 3)
+    let surface = c.child(compositor, 0, "wl_surface", [.New])
+    let role = c.child(shell, 2, "xdg_surface", [.New, .Obj(surface)])
+    let toplevel = c.child(role, 1, "xdg_toplevel", [.New])
+    let decorations = c.bind("zxdg_decoration_manager_v1", 1)
+    // Borders and shadows are the compositor's.
+    let decoration = c.child(decorations, 1, "zxdg_toplevel_decoration_v1", [.New, .Obj(toplevel)])
+    c.send(decoration, 1, [.Uint(2)])
+    let viewporter = c.bind("wp_viewporter", 1)
+    let scales = c.bind("wp_fractional_scale_manager_v1", 1)
+    let win = Window {
+        c, compositor, shm, shell, seat, data_manager: manager, shapes: 0, viewporter, surface, role, toplevel, egl: 0,
+    }
+    win.shapes = win.c.bind("wp_cursor_shape_manager_v1", 1)
+    if viewporter != 0 && scales != 0 {
+        win.viewport = win.c.child(viewporter, 1, "wp_viewport", [.New, .Obj(surface)])
+        win.fractional = win.c.child(scales, 1, "wp_fractional_scale_v1", [.New, .Obj(surface)])
+    }
+    if manager != 0 && seat != 0 {
+        win.data_device = win.c.child(manager, 1, "wl_data_device", [.New, .Obj(seat)])
+    }
+    win.set_title(title)
+    win.c.send(toplevel, 3, [.Text(app_id.clone())])
+    win.c.send(surface, 6, [])
+    if !token.is_empty() {
+        let activation = win.c.bind("xdg_activation_v1", 1)
+        win.c.send(activation, 2, [.Text(token.clone()), .Obj(surface)])
+    }
+    win.egl = Wl.egl_window(surface, w.to_i32(), h.to_i32())
+    win
+}
+
+pub fn Window.egl_window(w: Window) -> u64 { w.egl }
+
+pub fn Window.set_title(w: Window, title: str) needs { Wl, Sys, std.Unsafe } { w.c.send(w.toplevel, 2, [.Text(title.replace("\0", ""))]) }
+
+/// Sets the size in device pixels of what is drawn next, and in logical pixels of the window.
+pub fn Window.resize(w: Window, pw: u32, ph: u32, lw: u32, lh: u32, scale: f64) needs { Wl, Sys, std.Unsafe } {
+    Wl.egl_window_resize(w.egl, pw.to_i32(), ph.to_i32(), 0, 0)
+    if w.viewport != 0 {
+        w.c.send(w.viewport, 2, [.Int(lw.to_i32()), .Int(lh.to_i32())])
+    } else {
+        w.c.send(w.surface, 8, [.Int(std.num.max(std.f64.round(scale).to_i64(), 1).to_i32())])
+    }
+}
+
+/// Asks to be told when to draw the next frame.
+pub fn Window.ask_frame(mut w: Window) needs { Wl, Sys, std.Unsafe } { w.frame = w.c.child(w.surface, 3, "wl_callback", [.New]) }
+
+pub fn Window.seat_changed(mut w: Window, capabilities: u32) needs { Wl, Sys, std.Unsafe } {
+    let pointer = capabilities & 1 != 0
+    if pointer && w.pointer == 0 {
+        w.pointer = w.c.child(w.seat, 0, "wl_pointer", [.New])
+        w.shape_device = w.c.child(w.shapes, 1, "wp_cursor_shape_device_v1", [.New, .Obj(w.pointer)])
+    } else if !pointer && w.pointer != 0 {
+        w.c.end(w.shape_device, 0)
+        w.c.end(w.pointer, 1)
+        w.pointer = 0
+        w.shape_device = 0
+    }
+    let keyboard = capabilities & 2 != 0
+    if keyboard && w.keyboard == 0 {
+        w.keyboard = w.c.child(w.seat, 1, "wl_keyboard", [.New])
+    } else if !keyboard && w.keyboard != 0 {
+        w.c.end(w.keyboard, 0)
+        w.keyboard = 0
+    }
+}
+
+pub fn Window.set_cursor(w: Window, shape: u32) needs { Wl, Sys, std.Unsafe } {
+    w.c.send(w.shape_device, 1, [.Uint(w.entered), .Uint(shape)])
+}

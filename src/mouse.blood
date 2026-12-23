@@ -1,0 +1,281 @@
+/// The mouse: reporting it to programs, selecting text, and what else can be clicked and dragged.
+namespace terminal
+
+pub const BTN_LEFT: u32 = 0x110
+pub const BTN_RIGHT: u32 = 0x111
+pub const BTN_MIDDLE: u32 = 0x112
+
+/// The cell of window `id` at (x, y) logical pixels, clamped to it.
+pub fn App.cell_in(a: App, id: u32, x: f64, y: f64) -> (u64, u64) {
+    let .Some(i) = a.index(id) else { return (0, 0) }
+    let p = a.panes[i]
+    let (px, py) = a.px_in(id, x, y)
+    let cx = std.num.max(px, 0).to_u64() / a.fonts.metrics.cell_w.to_u64()
+    let cy = std.num.max(py, 0).to_u64() / a.fonts.metrics.cell_h.to_u64()
+    (std.num.min(cx, p.s.t.cols() - 1), std.num.min(cy, p.s.t.rows() - 1))
+}
+
+/// A point in logical pixels, in device pixels from window `id`'s text area.
+pub fn App.px_in(a: App, id: u32, x: f64, y: f64) -> (i64, i64) {
+    let .Some(i) = a.index(id) else { return (0, 0) }
+    let inner = a.panes[i].inner
+    let pad = a.pad_px().to_f64()
+    ((x * a.scale - inner.x.to_f64() - pad).to_i64(), (y * a.scale - inner.y.to_f64() - pad).to_i64())
+}
+
+priv fn App.point(a: App) -> Point { Point { line: a.panes[a.active()].s.shown_line(a.cell.1), col: a.cell.0 } }
+
+/// The lowest button held for the program, which drag motion reports.
+priv fn App.held_button(a: App) -> Option<u32> {
+    for b in 0..3 { if a.held & (1 << b.to_u32()) != 0 { return .Some(b.to_u32()) } }
+    .None
+}
+
+priv fn App.tracking(a: App) -> vt.MouseTracking { a.panes[a.active()].s.t.modes().mouse_tracking }
+
+priv fn App.reporting(a: App) -> bool { !(a.tracking() is .None) && !(a.kb.mods.shift && a.cfg.mouse.shift_overrides_grab) }
+
+priv fn App.report(mut a: App, button: u32, motion: bool, release: bool) needs { Machine } {
+    let (x, y) = a.cell
+    let m = a.kb.mods
+    let code = button + bit(motion, 32) + bit(m.shift, 4) + bit(m.alt, 8) + bit(m.ctrl, 16)
+    let end = if release { "m" } else { "M" }
+    match a.panes[a.active()].s.t.modes().mouse_encoding {
+        .Sgr => a.send_text("\x1b[<$code;${x + 1};${y + 1}$end"),
+        .SgrPixel => {
+            let (px, py) = a.px_in(a.active_id(), a.px, a.py)
+            a.send_text("\x1b[<$code;${std.num.max(px, 0) + 1};${std.num.max(py, 0) + 1}$end")
+        },
+        .Urxvt => a.send_text("\x1b[${32 + if release { 3 + (code & 28) } else { code }};${x + 1};${y + 1}M"),
+        _ => {
+            if x > 222 || y > 222 { return }
+            let c = if release { 3 + (code & 28) } else { code }
+            let b: [u8; 6] = [0x1b, '[', 'M', (32 + c).to_u8(), (33 + x).to_u8(), (33 + y).to_u8()]
+            a.send(b)
+        },
+    }
+}
+
+/// Whether programs hear about releases.
+priv fn App.hears_releases(a: App) -> bool { !(a.tracking() is .None) && !(a.tracking() is .X10) }
+
+pub fn App.pointer_button(mut a: App, button: u32, pressed: bool) needs { Machine } {
+    let (dx, dy) = ((a.px * a.scale).to_f32(), (a.py * a.scale).to_f32())
+    if pressed && a.tab_bar_press(dx, dy, button) {
+        a.bar_press = true
+        return
+    }
+    if !pressed && a.bar_press {
+        a.bar_press = false
+        return
+    }
+    let free = a.held == 0 && !a.selecting
+    if button == BTN_LEFT {
+        if pressed && free {
+            if a.scrollbar_at(dx, dy) is .Some((id, bar)) {
+                let scroll = if a.index(id) is .Some(i) { a.panes[i].s.t.viewport_offset() } else { 0 }
+                let top = bar.handle_top(scroll)
+                a.scrollbar_drag = .Some((id, if dy >= top && dy < top + bar.handle { dy - top } else { bar.handle / 2.0 }))
+                a.drag_scrollbar(dy)
+                return
+            }
+            if a.divider_at(dx, dy) is .Some(d) {
+                a.dragging = .Some(d)
+                return
+            }
+        } else if !pressed && (a.dragging is .Some(_) || a.scrollbar_drag is .Some(_)) {
+            a.dragging = .None
+            a.scrollbar_drag = .None
+            return
+        }
+    }
+    if pressed && free {
+        if a.pane_at(dx, dy) is .Some(id) && id != a.active_id() {
+            a.set_active_pane(id)
+            a.cell = a.cell_in(id, a.px, a.py)
+        }
+    }
+    if pressed && button == BTN_LEFT { a.dnd_press(a.active_id()) }
+    let code: u32 = match button {
+        BTN_LEFT => 0,
+        BTN_MIDDLE => 1,
+        BTN_RIGHT => 2,
+        _ => return,
+    }
+    // A release goes to whoever took the press, whatever shift or the program's mouse mode says
+    // now.
+    let mask: u32 = 1 << code
+    if !pressed && a.held & mask != 0 {
+        a.held = a.held ^ mask
+        if a.hears_releases() { a.report(code, false, true) }
+        return
+    }
+    if pressed && !a.selecting && a.reporting() {
+        a.held = a.held | mask
+        a.report(code, false, false)
+        return
+    }
+    if button != BTN_LEFT { return }
+    let i = a.active()
+    let p = a.point()
+    if pressed {
+        let count: u32 = 1
+        if a.last_click is .Some((t, q, n)) && a.now - t < 400 * MS && q == p { count = n % 3 + 1 }
+        a.last_click = .Some((a.now, p, count))
+        if count == 1 && a.panes[i].s.is_selected(p) && a.text_drag_press(a.active_id()) { return }
+        a.selecting = true
+        a.press_point = p
+        a.panes[i].s.mark(match count {
+            2 => .Some(Marked { anchor: p, head: p, grain: .Word }),
+            3 => .Some(Marked { anchor: p, head: p, grain: .Line }),
+            _ => .None,
+        })
+    } else if a.selecting {
+        if a.panes[i].s.marked is .None && a.hover is .Some(l) { a.open_link(l.uri.clone()) }
+        a.end_selection()
+    }
+}
+
+priv fn App.end_selection(mut a: App) needs { Machine } {
+    if !a.selecting { return }
+    a.selecting = false
+    if !a.cfg.mouse.copy_on_select { return }
+    let text = a.panes[a.active()].s.selected_text()
+    if !text.is_empty() { a.set_clipboard(text) }
+}
+
+/// The pointer left without its button release (the compositor took the grab): ends whatever the
+/// press started, as a release would.
+pub fn App.pointer_lost(mut a: App) needs { Machine } {
+    a.dnd_release()
+    a.bar_press = false
+    a.dragging = .None
+    a.scrollbar_drag = .None
+    a.end_selection()
+    let held = a.held
+    a.held = 0
+    if !a.hears_releases() { return }
+    for code in 0..3 { if held & (1 << code.to_u32()) != 0 { a.report(code.to_u32(), false, true) } }
+}
+
+priv fn App.set_icon(mut a: App, icon: u32) needs { Machine } {
+    if icon == a.icon { return }
+    a.icon = icon
+    a.win.set_cursor(icon)
+}
+
+priv fn App.plain_pointer(mut a: App, icon: u32) needs { Machine } {
+    if a.hover is .Some(_) {
+        a.hover = .None
+        a.dirty = true
+    }
+    a.set_icon(icon)
+}
+
+pub fn App.pointer_motion(mut a: App) needs { Machine } {
+    let (dx, dy) = ((a.px * a.scale).to_f32(), (a.py * a.scale).to_f32())
+    if a.dragging is .Some(d) {
+        a.drag_divider(d.handle, if d.vertical { dx } else { dy })
+        return
+    }
+    if a.scrollbar_drag is .Some(_) {
+        a.drag_scrollbar(dy)
+        return
+    }
+    if a.held == 0 && !a.selecting {
+        if a.scrollbar_at(dx, dy) is .Some(_) {
+            a.plain_pointer(CURSOR_DEFAULT)
+            return
+        }
+        if a.divider_at(dx, dy) is .Some(d) {
+            a.plain_pointer(if d.vertical { CURSOR_EW } else { CURSOR_NS })
+            return
+        }
+        if a.on_tab_bar(dx, dy) {
+            a.plain_pointer(CURSOR_DEFAULT)
+            return
+        }
+        if a.cfg.mouse.focus_follows_mouse && a.pane_at(dx, dy) is .Some(id) { a.set_active_pane(id) }
+    }
+    let cell = a.cell_in(a.active_id(), a.px, a.py)
+    let moved = cell != a.cell
+    a.cell = cell
+    if moved || a.hover is .None { a.update_hover() }
+    if !a.selecting && (a.reporting() || a.held != 0) {
+        if !moved && !(a.panes[a.active()].s.t.modes().mouse_encoding is .SgrPixel) { return }
+        let any = a.tracking() is .Any
+        if a.held_button() is .Some(b) {
+            if any || a.tracking() is .Button { a.report(b, true, false) }
+        } else if any {
+            a.report(3, true, false)
+        }
+        return
+    }
+    if a.selecting && moved {
+        let i = a.active()
+        let p = a.point()
+        a.panes[i].s.mark(.Some(if a.panes[i].s.marked is .Some(m) {
+            Marked { head: p, ..m }
+        } else {
+            Marked { anchor: a.press_point, head: p }
+        }))
+    }
+}
+
+priv fn App.update_hover(mut a: App) needs { Machine } {
+    let found: Option<Link> = .None
+    let i = a.active()
+    if !a.reporting() && !a.selecting {
+        found = a.panes[i].s.link_at(a.cell.0, a.cell.1)
+        if !a.cfg.detect_urls && found is .Some(l) && l.hover is .Range(_, _) { found = .None }
+    }
+    let old: Hover = if a.hover is .Some(l) { l.hover.clone() } else { .Nothing }
+    let new: Hover = if found is .Some(l) { l.hover.clone() } else { .Nothing }
+    if old != new {
+        a.hover = found
+        a.panes[i].s.dirty = true
+    }
+    a.set_icon(if a.hover is .Some(_) { CURSOR_POINTER } else if a.reporting() { CURSOR_DEFAULT } else { CURSOR_TEXT })
+}
+
+/// The shown scrollbar under (x, y) device pixels, and its window.
+priv fn App.scrollbar_at(a: App, x: f32, y: f32) -> Option<(u32, Scrollbar)> {
+    let sb = a.cfg.scrollbar
+    let reach = std.f32.round(fmax(sb.width, 8.0) * a.scale.to_f32())
+    let .Some(id) = a.pane_at(x, y) else { return .None }
+    let .Some(i) = a.index(id) else { return .None }
+    let r = a.panes[i].inner
+    if !scrollbar_shown(sb.mode, a.panes[i].s) || !r.contains(x, y) || x < r.x + r.w - reach { return .None }
+    let .Some(bar) = Scrollbar.of(a.panes[i].s.t, r, a.pad_px(), a.fonts.metrics.cell_h.to_f32(), sb.min_handle_height) else {
+        return .None
+    }
+    .Some((id, bar))
+}
+
+/// Moves the dragged scrollbar's handle to the pointer at `y` device pixels.
+priv fn App.drag_scrollbar(mut a: App, y: f32) {
+    let .Some((id, grab)) = a.scrollbar_drag else { return }
+    let .Some(i) = a.index(id) else { return }
+    let p = a.panes[i]
+    let ch = a.fonts.metrics.cell_h.to_f32()
+    let .Some(bar) = Scrollbar.of(p.s.t, p.inner, a.pad_px(), ch, a.cfg.scrollbar.min_handle_height) else { return }
+    let by = bar.scroll_at(y - grab).to_i64() - p.s.t.viewport_offset().to_i64()
+    a.panes[i].s.scroll(by)
+}
+
+/// Scrolls up by `lines` (down if negative): the program's way if it takes the mouse or the whole
+/// screen, otherwise through the history.
+pub fn App.wheel(mut a: App, lines: i64) needs { Machine } {
+    if lines == 0 { return }
+    let n = (if lines > 0 { lines } else { -lines }).to_u64()
+    let i = a.active()
+    if a.reporting() {
+        for _ in 0..n { a.report(if lines > 0 { 64 } else { 65 }, false, false) }
+    } else if a.panes[i].s.t.is_alt_screen() {
+        let key = encode_legacy(if lines > 0 { XK_UP } else { XK_DOWN }, "", Mods {}, a.panes[i].s.t.modes().app_cursor)
+        for _ in 0..n { a.send_text(key) }
+    } else {
+        a.panes[i].s.scroll(lines)
+        a.update_hover()
+    }
+}

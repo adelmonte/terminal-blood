@@ -1,0 +1,133 @@
+/// What keys mean: libxkbcommon with the compositor's keymap, and compose sequences.
+namespace terminal
+
+pub extern service Xkb {
+    fn context_new(flags: u32) -> u64 = "xkb_context_new"
+    fn keymap_from_string(ctx: u64, text: u64, format: u32, flags: u32) -> u64 = "xkb_keymap_new_from_string"
+    fn keymap_from_names(ctx: u64, names: u64, flags: u32) -> u64 = "xkb_keymap_new_from_names"
+    fn keymap_unref(k: u64) = "xkb_keymap_unref"
+    fn state_new(k: u64) -> u64 = "xkb_state_new"
+    fn state_unref(s: u64) = "xkb_state_unref"
+    fn update_mask(s: u64, depressed: u32, latched: u32, locked: u32, dl: u32, tl: u32, ll: u32) -> u32 = "xkb_state_update_mask"
+    fn one_sym(s: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym"
+    fn key_utf8(s: u64, key: u32, @ptr mut out: [u8], n: u64) -> i32 = "xkb_state_key_get_utf8"
+    fn mod_active(s: u64, name: std.ffi.CStr, what: u32) -> i32 = "xkb_state_mod_name_is_active"
+    fn key_layout(s: u64, key: u32) -> u32 = "xkb_state_key_get_layout"
+    fn syms_by_level(k: u64, key: u32, layout: u32, level: u32, @ptr mut out: [u64]) -> i32 = "xkb_keymap_key_get_syms_by_level"
+    fn repeats(k: u64, key: u32) -> i32 = "xkb_keymap_key_repeats"
+    fn to_utf32(sym: u32) -> u32 = "xkb_keysym_to_utf32"
+    fn to_lower(sym: u32) -> u32 = "xkb_keysym_to_lower"
+    fn compose_table(ctx: u64, locale: std.ffi.CStr, flags: u32) -> u64 = "xkb_compose_table_new_from_locale"
+    fn compose_state(table: u64, flags: u32) -> u64 = "xkb_compose_state_new"
+    fn compose_feed(s: u64, sym: u32) -> u32 = "xkb_compose_state_feed"
+    fn compose_status(s: u64) -> u32 = "xkb_compose_state_get_status"
+    fn compose_utf8(s: u64, @ptr mut out: [u8], n: u64) -> i32 = "xkb_compose_state_get_utf8"
+}
+
+pub struct Keyboard {
+    ctx: u64
+    keymap: u64 = 0
+    state: u64 = 0
+    us: u64 = 0
+    compose: u64 = 0
+    layout: u32 = 0
+    pub mods: Mods
+}
+
+pub fn Keyboard.new(locale: str) -> Keyboard needs { Xkb } {
+    let k = Keyboard { ctx: Xkb.context_new(0), mods: Mods {} }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(locale) catch { std.Malformed { .. } => return k }
+        let table = Xkb.compose_table(k.ctx, name, 0)
+        if table != 0 { k.compose = Xkb.compose_state(table, 0) }
+    }
+    k
+}
+
+/// Takes the keymap in a descriptor, which it closes.
+pub fn Keyboard.load(mut k: Keyboard, fd: i32, size: u64) needs { Xkb, Sys, std.Unsafe } {
+    let text: Vec<u8> = Vec.filled(size + 1, 0)
+    let _: i64 = Sys.pread(fd, mut text, size, 0) catch { std.os.Errno { .. } => 0 }
+    let _ = Sys.close(fd)
+    let p = c_copy(text)
+    let keymap = Xkb.keymap_from_string(k.ctx, p, 1, 0)
+    Sys.free(p)
+    if keymap == 0 { return }
+    if k.state != 0 {
+        Xkb.state_unref(k.state)
+        Xkb.keymap_unref(k.keymap)
+    }
+    k.keymap = keymap
+    k.state = Xkb.state_new(keymap)
+    if k.us == 0 {
+        let names = Sys.calloc(5, 8)
+        let us = c_text("us")
+        poke<u64>(names + 16, us)
+        k.us = Xkb.keymap_from_names(k.ctx, names, 0)
+        Sys.free(us)
+        Sys.free(names)
+    }
+}
+
+pub fn Keyboard.modifiers(mut k: Keyboard, depressed: u32, latched: u32, locked: u32, group: u32) needs { Xkb } {
+    if k.state == 0 { return }
+    let _ = Xkb.update_mask(k.state, depressed, latched, locked, 0, 0, group)
+    k.layout = group
+    k.mods = Mods {
+        ctrl: Xkb.mod_active(k.state, c"Control", 8) > 0
+        shift: Xkb.mod_active(k.state, c"Shift", 8) > 0
+        alt: Xkb.mod_active(k.state, c"Mod1", 8) > 0
+        logo: Xkb.mod_active(k.state, c"Mod4", 8) > 0
+        caps: Xkb.mod_active(k.state, c"Lock", 8) > 0
+        num: Xkb.mod_active(k.state, c"Mod2", 8) > 0
+    }
+}
+
+priv fn full_sym(code: u32) -> Sym needs { Xkb } {
+    Sym { code, ch: Xkb.to_utf32(code), lower: Xkb.to_lower(code) }
+}
+
+/// The key's unshifted keysym in a layout.
+priv fn level0(keymap: u64, key: u32, layout: u32) -> Option<Sym> needs { Xkb, std.Unsafe } {
+    if keymap == 0 { return .None }
+    let syms: [u64; 1] = [0]
+    if Xkb.syms_by_level(keymap, key, layout, 0, mut syms) < 1 { return .None }
+    .Some(full_sym(peek<u32>(syms[0])))
+}
+
+/// What a key event is; `key` is the kernel's number for it.
+pub fn Keyboard.input(mut k: Keyboard, key: u32, kind: KeyKind) -> KeyInput needs { Xkb, std.Unsafe } {
+    let code = key + 8
+    let input = KeyInput { sym: Sym { code: 0 }, base: .None, us: .None, text: "", mods: k.mods, kind }
+    if k.state == 0 { return input }
+    input.sym = full_sym(Xkb.one_sym(k.state, code))
+    input.base = level0(k.keymap, code, k.layout)
+    input.us = level0(k.us, code, 0)
+    if kind is .Release { return input }
+    let buf: [u8; 64] = [0; 64]
+    let n: i32 = 0
+    if k.compose != 0 && kind is .Press {
+        if Xkb.compose_feed(k.compose, input.sym.code) == 1 {
+            match Xkb.compose_status(k.compose) {
+                2 => {
+                    n = Xkb.compose_utf8(k.compose, mut buf, 64)
+                    // The key made the composed text, whatever its own symbol is.
+                    input.sym = Sym { code: 0xffffff }
+                    input.base = .None
+                },
+                0 => { n = Xkb.key_utf8(k.state, code, mut buf, 64) },
+                _ => {
+                    // In the middle of a sequence.
+                    input.sym = Sym { code: 0xffffff }
+                    input.base = .None
+                },
+            }
+        }
+    } else {
+        n = Xkb.key_utf8(k.state, code, mut buf, 64)
+    }
+    if n > 0 { input.text = std.text.from_utf8_lossy(buf[..std.num.min(n.to_u64(), 63)]) }
+    input
+}
+
+pub fn Keyboard.repeats(k: Keyboard, key: u32) -> bool needs { Xkb } { k.keymap != 0 && Xkb.repeats(k.keymap, key + 8) != 0 }

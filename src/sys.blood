@@ -1,0 +1,368 @@
+/// The operating system: memory shared with C, programs, pseudo-terminals and waiting.
+namespace terminal
+
+pub extern service Sys {
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn realloc(p: u64, n: u64) -> u64 = "realloc"
+    fn free(p: u64) = "free"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn strlen(p: u64) -> u64 = "strlen"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn signal(n: i32, how: u64) -> u64 = "signal"
+    fn kill(pid: i32, n: i32) -> i32 = "kill"
+    fn getpid() -> i32 = "getpid"
+    fn poll(fds: u64, n: u64, timeout: i32) -> i32 = "poll"
+    fn read(fd: i32, @ptr mut to: [u8], n: u64) -> i64 fails { std.os.Errno } = "read"
+    fn pread(fd: i32, @ptr mut to: [u8], n: u64, at: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn pipe(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
+    fn fcntl(fd: i32, what: i32, arg: i64) -> i32 = "fcntl"
+    fn openpt(flags: i32) -> i32 = "posix_openpt"
+    fn grantpt(fd: i32) -> i32 = "grantpt"
+    fn unlockpt(fd: i32) -> i32 = "unlockpt"
+    fn ptsname(fd: i32, @ptr mut to: [u8], n: u64) -> i32 = "ptsname_r"
+    fn ioctl(fd: i32, what: u64, @ptr mut arg: [u16]) -> i32 = "ioctl"
+    fn tcgetattr(fd: i32, @ptr mut t: [u32]) -> i32 = "tcgetattr"
+    fn tcsetattr(fd: i32, when: i32, @ptr t: [u32]) -> i32 = "tcsetattr"
+    fn tcgetpgrp(fd: i32) -> i32 = "tcgetpgrp"
+    fn actions_init(a: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn actions_open(a: u64, fd: i32, path: u64, flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen"
+    fn actions_dup(a: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn actions_chdir(a: u64, path: u64) -> i32 = "posix_spawn_file_actions_addchdir_np"
+    fn actions_destroy(a: u64) -> i32 = "posix_spawn_file_actions_destroy"
+    fn attr_init(a: u64) -> i32 = "posix_spawnattr_init"
+    fn attr_flags(a: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn attr_default(a: u64, set: u64) -> i32 = "posix_spawnattr_setsigdefault"
+    fn sigfillset(set: u64) -> i32 = "sigfillset"
+    fn spawnp(@ptr mut pid: [i32], file: u64, actions: u64, attr: u64, argv: u64, env: u64) -> i32 = "posix_spawnp"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "bind"
+    fn listen(fd: i32, n: i32) -> i32 = "listen"
+    fn accept(fd: i32, addr: u64, len: u64, flags: i32) -> i32 = "accept4"
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "connect"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    fn strerror(n: i32) -> u64 = "strerror"
+}
+
+const O_RDWR: i32 = 2
+const O_NOCTTY: i32 = 0x100
+const O_NONBLOCK: i32 = 0x800
+pub const O_CLOEXEC: i32 = 0x80000
+const IUTF8: u32 = 0x4000
+const TIOCSWINSZ: u64 = 0x5414
+const EINTR: i32 = 4
+const EAGAIN: i32 = 11
+
+pub const POLLIN: u32 = 1
+pub const POLLOUT: u32 = 4
+/// An error or the other end closing.
+pub const POLLGONE: u32 = 0x18
+
+pub fn poke<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move v) }
+
+/// Copies bytes to C memory, with a NUL after them. The caller frees it.
+pub fn c_copy(b: [u8]) -> u64 needs { Sys, std.Unsafe } {
+    let p = Sys.malloc(b.len() + 1)
+    if b.len() > 0 { let _ = Sys.copy_in(p, b, b.len()) }
+    poke<u8>(p + b.len(), 0)
+    p
+}
+
+pub fn c_text(s: str) -> u64 needs { Sys, std.Unsafe } { c_copy(std.bytes.of_str(s)) }
+
+/// Bytes from C memory.
+pub fn c_bytes(p: u64, n: u64) -> Vec<u8> needs { Sys } {
+    let v: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = Sys.copy_out(mut v, p, n) }
+    v
+}
+
+/// Dead children are reaped by the kernel, and writing to a closed pipe is an ordinary error.
+pub fn quiet_signals() needs { Sys } {
+    let _ = Sys.signal(17, 1)
+    let _ = Sys.signal(13, 1)
+}
+
+// Waiting
+
+/// File descriptors to wait on.
+pub struct Waits {
+    fds: Vec<i32>
+    want: Vec<u32>
+    got: Vec<u32>
+}
+
+pub fn Waits.new() -> Waits { Waits { fds: [], want: [], got: [] } }
+
+pub fn Waits.clear(mut w: Waits) {
+    w.fds.clear()
+    w.want.clear()
+    w.got.clear()
+}
+
+/// Adds a descriptor; `ready` takes the number returned.
+pub fn Waits.add(mut w: Waits, fd: i32, want: u32) -> u64 {
+    w.fds.push(fd)
+    w.want.push(want)
+    w.got.push(0)
+    w.fds.len() - 1
+}
+
+pub fn Waits.ready(w: Waits, i: u64) -> u32 { if i < w.got.len() { w.got[i] } else { 0 } }
+
+/// Waits for one of them, at most `ms` milliseconds (-1: for ever).
+pub fn Waits.wait(mut w: Waits, ms: i32) needs { Sys, std.Unsafe } {
+    let n = w.fds.len()
+    let p = Sys.malloc(n * 8 + 8)
+    for i in 0..n {
+        poke<i32>(p + i * 8, w.fds[i])
+        poke<u32>(p + i * 8 + 4, w.want[i])
+    }
+    if Sys.poll(p, n, ms) > 0 { for i in 0..n { w.got[i] = peek<u16>(p + i * 8 + 6).to_u32() } }
+    Sys.free(p)
+}
+
+// Reading and writing without waiting
+
+pub enum ReadResult { Data, Later, End }
+
+/// Adds what can be read now, at most `max` bytes, to `out`.
+pub fn read_some(fd: i32, max: u64, mut buf: Vec<u8>, mut out: std.bytes.Bytes) -> ReadResult needs { Sys } {
+    let n = std.num.min(max, buf.len())
+    let got = Sys.read(fd, mut buf, n) catch {
+        std.os.Errno { code } => return if code == EAGAIN || code == EINTR { .Later } else { .End }
+    }
+    if got == 0 { return .End }
+    out.push_bytes(buf[..got.to_u64()])
+    .Data
+}
+
+/// Bytes on their way to a descriptor that may not take them all at once.
+pub struct Outgoing {
+    pub fd: i32
+    bytes: std.bytes.Bytes
+    at: u64 = 0
+}
+
+pub fn Outgoing.new(fd: i32) -> Outgoing { Outgoing { fd, bytes: std.bytes.Bytes.new() } }
+
+pub fn Outgoing.is_empty(o: Outgoing) -> bool { o.at >= o.bytes.len() }
+
+pub fn Outgoing.push(mut o: Outgoing, b: [u8]) needs { Sys } {
+    if b.is_empty() { return }
+    o.bytes.push_bytes(b)
+    let _ = o.flush()
+}
+
+/// Writes what the other end will take. False if it is gone.
+pub fn Outgoing.flush(mut o: Outgoing) -> bool needs { Sys } {
+    while o.at < o.bytes.len() {
+        let rest = o.bytes.view_of()[o.at..]
+        let n = Sys.write(o.fd, rest, rest.len()) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                if code == EAGAIN { return true }
+                o.bytes.clear()
+                o.at = 0
+                return false
+            }
+        }
+        o.at += n.to_u64()
+    }
+    o.bytes.clear()
+    o.at = 0
+    true
+}
+
+pub fn set_nonblocking(fd: i32) needs { Sys } { let _ = Sys.fcntl(fd, 4, Sys.fcntl(fd, 3, 0).to_i64() | O_NONBLOCK.to_i64()) }
+
+// Programs
+
+/// Variables a parent kitty (or this terminal) may have set that would mislead programs about
+/// where they run.
+const DROP_ENV: [str; 10] = [
+    "KITTY_WINDOW_ID", "KITTY_PID", "KITTY_LISTEN_ON", "KITTY_PUBLIC_KEY", "KITTY_INSTALLATION_DIR", "WINDOWID",
+    "TERMINAL_WINDOW_ID", "TERMINAL_LISTEN_ON", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID",
+]
+
+/// Our environment for programs, as `NAME=value`, without the variables in `set` and then with
+/// them.
+pub fn child_env(set: [(str, str)]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let raw = std.sys.Fs.read("/proc/self/environ") catch { std.sys.IoError { .. } => [] }
+    let all = std.text.from_utf8_lossy(raw)
+    for v in all.split("\0") {
+        let eq = v.find("=") catch { NotFound { .. } => continue }
+        let name = v[..eq].clone()
+        let drop = false
+        for d in DROP_ENV { if name == d { drop = true } }
+        for s in set { if name == s.0 { drop = true } }
+        if !drop { out.push(v.clone()) }
+    }
+    for s in set { out.push("${s.0}=${s.1}") }
+    out
+}
+
+/// Where a program's input and output go.
+pub enum Streams {
+    /// A terminal, by its path; the program leads its own session on it.
+    Tty(str),
+    /// Nowhere, except output to this descriptor if it isn't -1.
+    Null(i32),
+}
+
+priv fn c_list(items: [str]) -> u64 needs { Sys, std.Unsafe } {
+    let p = Sys.malloc((items.len() + 1) * 8)
+    for i in 0..items.len() { poke<u64>(p + i * 8, c_text(items[i])) }
+    poke<u64>(p + items.len() * 8, 0)
+    p
+}
+
+priv fn free_list(p: u64, n: u64) needs { Sys, std.Unsafe } {
+    for i in 0..n { Sys.free(peek<u64>(p + i * 8)) }
+    Sys.free(p)
+}
+
+/// Starts a program. Fails with the reason.
+pub fn spawn(argv: [str], env: [str], cwd: Option<str>, streams: Streams) -> i32 needs { Sys, std.Unsafe } fails { Failure } {
+    let actions = Sys.calloc(1, 80)
+    let attr = Sys.calloc(1, 336)
+    let every = Sys.calloc(1, 128)
+    let _ = Sys.actions_init(actions)
+    let _ = Sys.attr_init(attr)
+    let _ = Sys.sigfillset(every)
+    let _ = Sys.attr_default(attr, every)
+    let path = c_text(if streams is .Tty(p) { p.clone() } else { "/dev/null" })
+    let dir = c_text(cwd ?? "")
+    let flags: i16 = match streams {
+        .Tty(_) => {
+            // The session's first terminal becomes its controlling one.
+            let _ = Sys.actions_open(actions, 0, path, O_RDWR, 0)
+            let _ = Sys.actions_dup(actions, 0, 1)
+            let _ = Sys.actions_dup(actions, 0, 2)
+            0x80 | 0x08 | 0x04
+        },
+        .Null(out) => {
+            let _ = Sys.actions_open(actions, 0, path, O_RDWR, 0)
+            let _ = Sys.actions_dup(actions, if out >= 0 { out } else { 0 }, 1)
+            let _ = Sys.actions_dup(actions, 0, 2)
+            0x02 | 0x08 | 0x04
+        },
+    }
+    if cwd is .Some(_) { let _ = Sys.actions_chdir(actions, dir) }
+    let _ = Sys.attr_flags(attr, flags)
+    let args = c_list(argv)
+    let vars = c_list(env)
+    let pid: [i32; 1] = [0]
+    let error = Sys.spawnp(mut pid, peek<u64>(args), actions, attr, args, vars)
+    let _ = Sys.actions_destroy(actions)
+    free_list(args, argv.len())
+    free_list(vars, env.len())
+    for p in [actions, attr, every, path, dir] { Sys.free(p) }
+    if error != 0 { fail Failure { message: peek_text(Sys.strerror(error)) } }
+    pid[0]
+}
+
+pub struct Failure { pub message: str }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+/// Starts a program that has nothing to do with our terminals.
+pub fn spawn_detached(argv: [str], cwd: Option<str>) needs { Sys, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if argv.is_empty() { return }
+    let dir: Option<str> = if cwd is .Some(d) && is_dir(d) { .Some(d.clone()) } else { .None }
+    let _: i32 = spawn(argv, child_env([]), dir, .Null(-1)) catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("terminal: cannot run ${argv[0]}: $message")
+            return
+        }
+    }
+}
+
+/// Starts a program and returns the descriptor its output can be read from.
+pub fn spawn_reading(argv: [str]) -> Option<i32> needs { Sys, std.Unsafe, std.sys.Fs } {
+    let fds: [i32; 2] = [-1, -1]
+    if Sys.pipe(mut fds, O_CLOEXEC) != 0 { return .None }
+    let pid = spawn(argv, child_env([]), .None, .Null(fds[1])) catch { Failure { .. } => -1 }
+    let _ = Sys.close(fds[1])
+    if pid < 0 {
+        let _ = Sys.close(fds[0])
+        return .None
+    }
+    set_nonblocking(fds[0])
+    .Some(fds[0])
+}
+
+// Pseudo-terminals
+
+/// A pseudo-terminal and the program running in it.
+pub struct Pty {
+    pub fd: i32
+    pub pid: i32
+    pub out: Outgoing
+}
+
+priv fn set_size(fd: i32, cols: u64, rows: u64, cell_w: u32, cell_h: u32) needs { Sys } {
+    let w = std.num.min(cols.to_u32() * cell_w, 65535).to_u16()
+    let h = std.num.min(rows.to_u32() * cell_h, 65535).to_u16()
+    let size: [u16; 4] = [rows.to_u16(), cols.to_u16(), w, h]
+    let _ = Sys.ioctl(fd, TIOCSWINSZ, mut size)
+}
+
+pub fn Pty.open(
+    argv: [str], cwd: Option<str>, vars: [(str, str)], cols: u64, rows: u64, cell_w: u32, cell_h: u32,
+) -> Pty needs { Sys, std.Unsafe, std.sys.Fs } fails { Failure } {
+    let fd = Sys.openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)
+    let name: [u8; 64] = [0; 64]
+    if fd < 0 || Sys.grantpt(fd) != 0 || Sys.unlockpt(fd) != 0 || Sys.ptsname(fd, mut name, 64) != 0 {
+        fail Failure { message: "no pseudo-terminal available" }
+    }
+    let len: u64 = 0
+    while name[len] != 0 { len += 1 }
+    let modes: [u32; 16] = [0; 16]
+    if Sys.tcgetattr(fd, mut modes) == 0 {
+        modes[0] = modes[0] | IUTF8
+        let _ = Sys.tcsetattr(fd, 0, modes)
+    }
+    set_size(fd, cols, rows, cell_w, cell_h)
+    let set: Vec<(str, str)> = [
+        ("TERM", "xterm-kitty"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "terminal"), ("TERM_PROGRAM_VERSION", VERSION),
+    ]
+    for v in vars { set.push((v.0.clone(), v.1.clone())) }
+    let pid = spawn(argv, child_env(set), cwd, .Tty(std.text.from_utf8_lossy(name[..len]))) catch {
+        Failure { message } => {
+            let _ = Sys.close(fd)
+            fail Failure { message }
+        }
+    }
+    set_nonblocking(fd)
+    Pty { fd, pid, out: Outgoing.new(fd) }
+}
+
+pub fn Pty.resize(p: Pty, cols: u64, rows: u64, cell_w: u32, cell_h: u32) needs { Sys } { set_size(p.fd, cols, rows, cell_w, cell_h) }
+
+/// Hangs up on the program.
+pub fn Pty.close(p: Pty) needs { Sys } {
+    let _ = Sys.kill(p.pid, 1)
+    let _ = Sys.close(p.fd)
+}
+
+/// The working directory and command line of the foreground program.
+pub fn Pty.foreground(p: Pty) -> Option<(str, Vec<str>)> needs { Sys, std.sys.Fs } {
+    let pid = Sys.tcgetpgrp(p.fd)
+    if pid <= 0 { return .None }
+    let cwd = std.sys.Fs.read_link("/proc/$pid/cwd") catch { std.sys.IoError { .. } => return .None }
+    let raw = std.sys.Fs.read("/proc/$pid/cmdline") catch { std.sys.IoError { .. } => [] }
+    let args: Vec<str> = []
+    for a in std.text.from_utf8_lossy(raw).split("\0") { if !a.is_empty() { args.push(a.clone()) } }
+    .Some((cwd, args))
+}

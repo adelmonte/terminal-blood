@@ -544,10 +544,11 @@ priv fn Session.abs(s: Session, p: Point) -> vt.AbsPoint {
     if p.line < first { vt.AbsPoint.new(0, 0) } else { vt.AbsPoint.new(p.line - first, p.col) }
 }
 
-pub fn Session.resize(mut s: Session, rows: u64, cols: u64, cell_w: u32, cell_h: u32) {
+/// Sets the size in cells, and the cells' in pixels; false if nothing changed.
+pub fn Session.resize(mut s: Session, rows: u64, cols: u64, cell_w: u32, cell_h: u32) -> bool {
     let same = s.t.rows() == rows && s.t.cols() == cols
     let px = vt.PixelSize.new(cols.to_u32() * cell_w, rows.to_u32() * cell_h)
-    if same && s.t.pixel_size() == .Some(px) { return }
+    if same && s.t.pixel_size() == .Some(px) { return false }
     s.t.resize_with_pixels(vt.GridSize.new(rows, cols), .Some(px))
     if !same {
         s.marked = .None
@@ -555,6 +556,7 @@ pub fn Session.resize(mut s: Session, rows: u64, cols: u64, cell_w: u32, cell_h:
     }
     s.dirty = true
     s.take_events()
+    true
 }
 
 pub fn Session.scroll(mut s: Session, lines: i64) {

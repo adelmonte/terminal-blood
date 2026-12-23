@@ -1,0 +1,1130 @@
+/// The application: events in, frames out, bytes to and from the programs.
+namespace terminal
+
+/// Everything outside the program that it uses.
+bundle Machine = { Sys, Wl, Xkb, Egl, Gl, Ft, Fc, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env }
+
+const MS: u64 = 1_000_000
+/// Longest a program may hold back drawing with synchronized output.
+const SYNC_TIMEOUT: u64 = 150 * MS
+/// Time between the steps of a cursor fading in and out.
+const FADE_STEP: u64 = 33 * MS
+const BELL_GAP: u64 = 100 * MS
+/// Most of a program's output taken before looking at anything else.
+const READ_MAX: u64 = 4 << 20
+
+pub const TEXT_MIMES: [str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT"]
+
+pub struct Options {
+    pub app_id: str = "terminal"
+    pub title: Option<str> = .None
+    pub directory: Option<str> = .None
+    pub command: Vec<str>
+    pub config: Config
+    pub config_error: str = ""
+    /// Arguments a new window is started with (`-c`, `-o`).
+    pub passthrough: Vec<str>
+}
+
+/// The cursor trail animation: four corners chasing the cursor's cell.
+@derive(Copy)
+struct Trail {
+    corners: Corners
+    target: Rect
+    moved: u64
+    tick: u64
+    active: bool = false
+}
+
+/// A window of a tab: a terminal and its program.
+pub struct Pane {
+    pub id: u32
+    /// Its tab.
+    pub tab: u32
+    pub s: Session
+    pub pty: Pty
+    pub title: str
+    /// Its share of the tab, in device pixels.
+    pub place: Rect
+    /// Inside the border: padding and text.
+    pub inner: Rect
+    trail: Option<Trail> = .None
+    /// Rang the bell while not focused.
+    pub bell: bool = false
+    sync_since: Option<u64> = .None
+    /// Shown over this window until it exits.
+    pub overlay_for: Option<u32> = .None
+}
+
+pub struct Tab {
+    pub id: u32
+    pub layout: Layout
+    pub active: u32
+    /// Windows by when they were last focused, the latest last.
+    pub history: Vec<u32>
+    /// New output since the tab was last shown.
+    pub activity: bool = false
+    /// Set with set-tab-title; otherwise the active window's title.
+    pub title: Option<str> = .None
+}
+
+pub enum Modal {
+    Nothing,
+    /// Asking for a tab title; what has been typed.
+    TabTitle(str),
+    /// kitty's start_resizing_window: letters resize the active window.
+    Resizing,
+}
+
+/// A tab's place in the tab bar, for clicks.
+@derive(Copy)
+pub struct TabHit {
+    pub x0: f32
+    pub x1: f32
+    pub tab: u32
+}
+
+/// What is done with bytes being read from a descriptor.
+pub enum Purpose {
+    Paste,
+    /// Something dropped on a window whose program doesn't take drops.
+    Dropped { offer: u64, pane: u32, uris: bool },
+    /// Dropped data that the program in a window asked for.
+    DropData { pane: u32, index: i64 },
+    /// The MIME type of the file a clicked link names.
+    LinkType(LinkTarget),
+    /// A remote control request; answered on the same descriptor.
+    Request,
+}
+
+pub struct Reading {
+    pub fd: i32
+    pub data: std.bytes.Bytes
+    pub purpose: Purpose
+}
+
+/// Something another program offers on the clipboard or in a drag.
+pub struct Offer {
+    pub id: u64
+    pub mimes: Vec<str>
+    pub actions: u32 = 0
+}
+
+pub struct App {
+    pub win: Window
+    pub kb: Keyboard
+    pub r: Renderer
+    pub fonts: Fonts
+    pub cfg: Config
+    bindings: Bindings
+    pub panes: Vec<Pane>
+    pub tabs: Vec<Tab>
+    pub active_tab: u64 = 0
+    /// Tab ids by when they were last shown, the latest last.
+    pub tab_history: Vec<u32>
+    pub tab_hits: Vec<TabHit>
+    /// Ids for new windows and tabs.
+    pub next_id: u32 = 1
+    /// Something besides a terminal (the tab bar, focus) needs a redraw.
+    pub dirty: bool = true
+    /// What new windows run, and where.
+    pub shell: Vec<str>
+    pub start_dir: Option<str>
+    font_size: f32
+    pub width: u32
+    pub height: u32
+    want_w: u32 = 0
+    want_h: u32 = 0
+    pub scale: f64 = 1.0
+    configured: bool = false
+    frame_pending: bool = false
+    pub focused: bool = false
+    pub title_locked: bool = false
+    pub serial: u32 = 0
+    // Pointer.
+    pub px: f64 = 0.0
+    pub py: f64 = 0.0
+    moved: bool = false
+    pub cell: (u64, u64)
+    /// Buttons pressed while reporting, one bit per button code.
+    held: u32 = 0
+    pub selecting: bool = false
+    press_point: Point = Point { line: 0, col: 0 }
+    last_click: Option<(u64, Point, u32)> = .None
+    scroll_acc: f64 = 0.0
+    axis: Axis = Axis {}
+    pub hover: Option<Link> = .None
+    icon: u32 = CURSOR_TEXT
+    /// The left button went down on the tab bar.
+    bar_press: bool = false
+    /// The divider being dragged.
+    dragging: Option<Divider> = .None
+    /// The window whose scrollbar is being dragged, and where on the handle it was grabbed.
+    scrollbar_drag: Option<(u32, f32)> = .None
+    // Keyboard.
+    /// Keys whose press ran a binding; their release is not sent.
+    consumed: Vec<u32>
+    repeat_rate: u32 = 25
+    repeat_delay: u32 = 600
+    repeating: Option<(u32, u64)> = .None
+    pub modal: Modal = .Nothing
+    // Time.
+    pub now: u64
+    blink_on: bool = true
+    last_input: u64
+    blink_at: Option<u64> = .None
+    fade_at: Option<u64> = .None
+    sync_at: Option<u64> = .None
+    last_draw: u64
+    last_bell: u64 = 0
+    // Other programs.
+    pub offers: Vec<Offer>
+    selection_offer: u64 = 0
+    clipboard: Option<(u64, str)> = .None
+    pub readings: Vec<Reading>
+    pub writings: Vec<Outgoing>
+    pub dnd: Dnd
+    listener: i32 = -1
+    socket: str = ""
+    app_id: str
+    passthrough: Vec<str>
+    pub exit: bool = false
+    buf: Vec<u8>
+}
+
+/// Wheel and touchpad scrolling since the last pointer frame.
+@derive(Copy)
+struct Axis {
+    distance: f64 = 0.0
+    steps: i32 = 0
+    stop: bool = false
+    any: bool = false
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+priv fn seconds(s: f32) -> u64 { (s.to_f64() * 1e9).to_u64() }
+
+pub fn base_name(path: str) -> str {
+    let slash = std.text.rfind(path, "/") catch { NotFound { .. } => return path.clone() }
+    path[slash + 1..].clone()
+}
+
+// Finding things
+
+pub fn App.index(a: App, id: u32) -> Option<u64> {
+    for i in 0..a.panes.len() { if a.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The active window's place in `panes`.
+pub fn App.active(a: App) -> u64 { a.index(a.tabs[a.active_tab].active) ?? 0 }
+
+pub fn App.active_id(a: App) -> u32 { a.tabs[a.active_tab].active }
+
+/// Ids and regions of the active tab's visible windows.
+pub fn App.visible(a: App) -> Vec<(u32, Rect)> {
+    let tab = a.tabs[a.active_tab]
+    tab.layout.rects(a.content(), tab.active)
+}
+
+// Size
+
+pub fn App.pad_px(a: App) -> f32 { std.f64.round(a.cfg.window.padding.to_f64() * a.scale).to_f32() }
+
+priv fn App.relayout(mut a: App) needs { Machine } {
+    let pw = std.num.max(std.f64.round(a.width.to_f64() * a.scale).to_i64(), 1).to_u32()
+    let ph = std.num.max(std.f64.round(a.height.to_f64() * a.scale).to_i64(), 1).to_u32()
+    a.r.resize(pw, ph)
+    a.win.resize(pw, ph, a.width, a.height, a.scale)
+    a.layout_panes()
+}
+
+priv fn App.set_font_size(mut a: App, size: f32) needs { Machine } {
+    a.font_size = fclamp(size, 4.0, 200.0)
+    a.fonts.set_size(a.cfg.font, a.font_size, a.scale)
+    a.r.clear_glyphs()
+    a.relayout()
+}
+
+priv fn App.set_scale(mut a: App, scale: f64) needs { Machine } {
+    if scale == a.scale || scale <= 0.0 { return }
+    a.scale = scale
+    a.fonts.set_size(a.cfg.font, a.font_size, a.scale)
+    a.r.clear_glyphs()
+    if a.configured { a.relayout() }
+}
+
+// Drawing
+
+priv fn corners_of(r: Rect) -> Corners {
+    Corners {
+        a: Spot { x: r.x, y: r.y }, b: Spot { x: r.x + r.w, y: r.y }, c: Spot { x: r.x + r.w, y: r.y + r.h }, d: Spot { x: r.x, y: r.y + r.h },
+    }
+}
+
+priv fn center_of(c: Corners) -> Spot { Spot { x: (c.a.x + c.b.x + c.c.x + c.d.x) / 4.0, y: (c.a.y + c.b.y + c.c.y + c.d.y) / 4.0 } }
+
+/// Moves a trail's corner toward `goal`; true when it is there.
+priv fn chase(mut s: Spot, goal: Spot, center: Spot, move_x: f32, move_y: f32, dt: f32, cfg: CursorConfig) -> bool {
+    // Corners on the side the cursor moved to lead; the rest trail.
+    let leading = (goal.x - center.x) * move_x + (goal.y - center.y) * move_y > 0.0
+    let decay = fmax(if leading { cfg.decay_fast } else { cfg.decay_slow }, 0.001)
+    let k = 1.0 - std.f32.exp2(-10.0 * dt / decay)
+    s.x += (goal.x - s.x) * k
+    s.y += (goal.y - s.y) * k
+    std.f32.abs(goal.x - s.x) <= 0.5 && std.f32.abs(goal.y - s.y) <= 0.5
+}
+
+/// Advances the active window's cursor trail; returns its corners while it animates.
+priv fn App.update_trail(mut a: App) -> Option<Corners> {
+    let cfg = a.cfg.cursor
+    let i = a.active()
+    if cfg.trail == 0 {
+        a.panes[i].trail = .None
+        return .None
+    }
+    let pad = a.pad_px()
+    let (cw, ch) = (a.fonts.metrics.cell_w.to_f32(), a.fonts.metrics.cell_h.to_f32())
+    let p = a.panes[i]
+    let cur = p.s.t.cursor()
+    let area = Rect { x: p.inner.x + pad + cur.col.to_f32() * cw, y: p.inner.y + pad + cur.row.to_f32() * ch, w: cw, h: ch }
+    let visible = p.s.t.modes().cursor_visible && p.s.t.viewport_offset() == 0
+    let t = p.trail ?? Trail { corners: corners_of(area), target: area, moved: a.now, tick: a.now }
+    let shown: Option<Corners> = .None
+    if !visible {
+        t.active = false
+        t.target = area
+        t.corners = corners_of(area)
+    } else {
+        if area != t.target {
+            let far = fmax(std.f32.abs(area.x - t.target.x) / cw, std.f32.abs(area.y - t.target.y) / ch)
+            let still = a.now - t.moved >= cfg.trail.to_u64() * MS
+            if (still || t.active) && far >= cfg.trail_start_threshold {
+                if !t.active { t.tick = a.now }
+                t.active = true
+            } else if !t.active {
+                t.corners = corners_of(area)
+            }
+            t.target = area
+            t.moved = a.now
+        }
+        if t.active {
+            let dt = (a.now - t.tick).to_f32() / 1e9
+            t.tick = a.now
+            let goal = corners_of(area)
+            let (gc, cc) = (center_of(goal), center_of(t.corners))
+            let (mx, my) = (gc.x - cc.x, gc.y - cc.y)
+            let there = chase(mut t.corners.a, goal.a, gc, mx, my, dt, cfg)
+            there = chase(mut t.corners.b, goal.b, gc, mx, my, dt, cfg) && there
+            there = chase(mut t.corners.c, goal.c, gc, mx, my, dt, cfg) && there
+            there = chase(mut t.corners.d, goal.d, gc, mx, my, dt, cfg) && there
+            if there {
+                t.active = false
+                t.corners = goal
+            } else {
+                shown = .Some(t.corners)
+            }
+        }
+    }
+    a.panes[i].trail = .Some(t)
+    shown
+}
+
+/// The cursor is animating and needs another frame now.
+priv fn App.animating(mut a: App) -> bool {
+    if a.panes[a.active()].trail is .Some(t) && t.active { return true }
+    if a.frame_pending || !a.cfg.cursor.blink_ease || !a.blinking() { return false }
+    let due = a.last_draw + FADE_STEP
+    if a.now >= due { return true }
+    a.fade_at = .Some(due)
+    false
+}
+
+pub fn scrollbar_shown(mode: ScrollbarMode, s: Session) -> bool {
+    match mode {
+        .Never => false,
+        .Always => true,
+        .Scrolled => s.t.viewport_offset() > 0,
+    }
+}
+
+priv fn App.draw(mut a: App) needs { Machine } {
+    a.now = std.sys.Clock.now()
+    a.win.ask_frame()
+    let trail = a.update_trail()
+    let cc = a.cfg.cursor
+    let blinking = a.blinking()
+    let alpha: f32 = 1.0
+    if cc.blink_ease && blinking {
+        let phase = (a.now - a.last_input).to_f32() / 1e9 / cc.blink_interval
+        alpha = 0.5 + 0.5 * std.f32.cos(3.1415927 * phase)
+    }
+    let hidden = !cc.blink_ease && !a.blink_on && blinking
+    let visible = a.visible()
+    let ids: Vec<u32> = []
+    for v in visible { ids.push(v.0) }
+    a.r.keep_built(ids)
+    let shapes = a.decorations()
+    let pad = a.pad_px()
+    let (cw, ch) = (a.fonts.metrics.cell_w.to_f32(), a.fonts.metrics.cell_h.to_f32())
+    let live: Set<u64> = Set.new()
+    for i in 0..a.panes.len() { a.panes[i].s.send_images(a.panes[i].id, mut a.r, mut live) }
+    a.r.keep_images(live)
+    let active = a.active_id()
+    a.r.begin(a.panes[a.active()].s.t.palette_color(.Background), a.cfg.window.opacity)
+    let height = a.r.height.to_f32()
+    for id in ids {
+        let .Some(i) = a.index(id) else { continue }
+        let mine = id == active
+        let p = a.panes[i]
+        let images = p.s.image_quads(id, p.inner.x + pad, p.inner.y + pad, cw, ch, height)
+        let look = Look {
+            area: p.inner
+            pad
+            scale: a.scale.to_f32()
+            focused: a.focused && mine
+            cursor_visible: !(mine && hidden)
+            cursor_alpha: if mine { alpha } else { 1.0 }
+            cursor_shape: p.s.shape
+            trail: if mine { trail } else { .None }
+            cursor_color: p.s.t.palette_color(.Cursor)
+            cursor_text: a.cfg.colors.cursor_text
+            selection: p.s.shown_selection()
+            selection_fg: a.cfg.colors.selection_foreground
+            selection_bg: a.cfg.colors.selection_background
+            hover: if mine && a.hover is .Some(h) { h.hover.clone() } else { .Nothing }
+            url_color: a.cfg.colors.url
+            scrollbar: if scrollbar_shown(a.cfg.scrollbar.mode, p.s) { .Some(a.cfg.scrollbar) } else { .None }
+            palette_serial: p.s.palette_serial
+        }
+        a.r.draw_term(id, p.s.t, p.s.sized, mut a.fonts, look, images)
+        a.panes[i].s.dirty = false
+    }
+    a.r.draw_shapes(mut a.fonts, shapes)
+    a.r.finish()
+    a.frame_pending = true
+    a.last_draw = a.now
+    a.dirty = false
+}
+
+/// Runs after every batch of events: answers the programs, does what they asked for, and draws if
+/// something changed.
+priv fn App.after_events(mut a: App) needs { Machine } {
+    let notes: Vec<(u32, Note)> = []
+    for i in 0..a.panes.len() {
+        if a.panes[i].s.replies.len() > 0 {
+            let b = std.mem.replace(mut a.panes[i].s.replies, std.bytes.Bytes.new())
+            a.panes[i].pty.out.push(b.view_of())
+        }
+        if a.panes[i].s.notes.len() > 0 {
+            let id = a.panes[i].id
+            for n in std.mem.take(mut a.panes[i].s.notes) { notes.push((id, n.clone())) }
+        }
+    }
+    let focused_id = a.active_id()
+    for (id, note) in notes {
+        let .Some(i) = a.index(id) else { continue }
+        match note {
+            .Title(t) => {
+                a.panes[i].title = t.clone()
+                if id == focused_id && !a.title_locked { a.win.set_title(t) }
+                a.dirty = true
+            },
+            .Clipboard(t) => a.set_clipboard(t.clone()),
+            .Dnd(meta, payload) => a.dnd_message(id, meta, payload),
+            .Notify { title, body } => notify(title, body),
+            .Bell => {
+                if id != focused_id || !a.focused {
+                    a.panes[i].bell = true
+                    a.dirty = true
+                }
+                if !a.cfg.bell_command.is_empty() && a.now - a.last_bell > BELL_GAP {
+                    a.last_bell = a.now
+                    spawn_detached(a.cfg.bell_command, .None)
+                }
+            },
+        }
+    }
+    if a.exit { return }
+    let waiting: Option<u64> = .None
+    let changed = a.dirty
+    for v in a.visible() {
+        let .Some(i) = a.index(v.0) else { continue }
+        if a.panes[i].s.dirty { changed = true }
+        if a.panes[i].s.t.modes().sync_output {
+            let since = a.panes[i].sync_since ?? a.now
+            a.panes[i].sync_since = .Some(since)
+            if a.now - since < SYNC_TIMEOUT { waiting = earlier(waiting, .Some(since + SYNC_TIMEOUT)) }
+        } else {
+            a.panes[i].sync_since = .None
+        }
+    }
+    a.sync_at = waiting
+    if waiting is .Some(_) { return }
+    if a.animating() { changed = true }
+    if a.configured && changed && !a.frame_pending { a.draw() }
+}
+
+/// Sends bytes to the active window's program.
+pub fn App.send(mut a: App, bytes: [u8]) needs { Machine } { a.panes[a.active()].pty.out.push(bytes) }
+
+pub fn App.send_text(mut a: App, text: str) needs { Machine } { a.send(std.bytes.of_str(text)) }
+
+// Cursor blinking
+
+priv fn App.blinking(a: App) -> bool {
+    a.cfg.cursor.blink_interval > 0.0 && a.focused && a.panes[a.active()].s.t.modes().cursor_blink
+        && a.now - a.last_input < seconds(a.cfg.cursor.stop_blinking_after)
+}
+
+pub fn App.reset_blink(mut a: App) {
+    a.last_input = a.now
+    if !a.blink_on {
+        a.blink_on = true
+        a.dirty = true
+    }
+    a.blink_at = if a.cfg.cursor.blink_interval > 0.0 { .Some(a.now + seconds(a.cfg.cursor.blink_interval)) } else { .None }
+}
+
+priv fn App.blink(mut a: App) {
+    let ease = a.cfg.cursor.blink_ease
+    if a.blinking() {
+        a.blink_on = !a.blink_on
+        if !ease { a.dirty = true }
+        a.blink_at = .Some(a.now + seconds(a.cfg.cursor.blink_interval))
+        return
+    }
+    // Fading may have stopped at any opacity.
+    if !a.blink_on || ease {
+        a.blink_on = true
+        a.dirty = true
+    }
+    a.blink_at = .None
+}
+
+// Keyboard
+
+priv fn App.key(mut a: App, code: u32, kind: KeyKind) needs { Machine } {
+    let k = a.kb.input(code, kind)
+    let flags = a.panes[a.active()].s.t.kitty_flags().bits().to_u32()
+    let modifier = is_modifier(k.sym.code)
+    if kind is .Release {
+        if index_of(a.consumed, code) is .Some(i) {
+            let last = a.consumed.len() - 1
+            a.consumed.swap(i, last)
+            let _ = a.consumed.try_pop()
+            return
+        }
+        if flags & 2 == 0 { return }
+    } else if !modifier {
+        a.reset_blink()
+        if !(a.modal is .Nothing) {
+            if kind is .Press { a.consumed.push(code) }
+            a.modal_key(k)
+            return
+        }
+        if a.bindings.lookup(k.sym, k.base, k.mods) is .Some(action) {
+            if kind is .Press { a.consumed.push(code) }
+            a.action(action)
+            return
+        }
+    }
+    let app_cursor = a.panes[a.active()].s.t.modes().app_cursor
+    let text = ""
+    if flags == 0 {
+        if kind is .Release || modifier { return }
+        text = encode_legacy(k.sym.code, k.text, k.mods, app_cursor)
+    } else {
+        text = encode_kitty(k, flags, app_cursor)
+    }
+    if text.is_empty() { return }
+    if !(kind is .Release) {
+        let i = a.active()
+        a.panes[i].s.scroll_bottom()
+    }
+    a.send_text(text)
+}
+
+/// A key while the tab title prompt or resizing mode is up.
+priv fn App.modal_key(mut a: App, k: KeyInput) needs { Machine } {
+    a.dirty = true
+    let modal = std.mem.replace(mut a.modal, .Nothing)
+    match modal {
+        .Nothing => {},
+        .TabTitle(typed) => {
+            let text = typed.clone()
+            match k.sym.code {
+                XK_ESCAPE => return,
+                XK_RETURN | KP_ENTER => {
+                    let title = text.trim().clone()
+                    a.tabs[a.active_tab].title = if title.is_empty() { .None } else { .Some(title) }
+                    return
+                },
+                XK_BACKSPACE => {
+                    if text.len() > 0 { text = text[..text.floor_char_boundary(text.len() - 1)].clone() }
+                },
+                _ => { for c in k.text.chars() { if c >= 0x20 && !(c >= 0x7f && c < 0xa0) { text.push_char(c) } } },
+            }
+            a.modal = .TabTitle(text)
+        },
+        .Resizing => {
+            let cells: u64 = if k.mods.ctrl { 4 } else { 2 }
+            let how: Option<Resize> = match k.sym.lower {
+                'w' => .Some(.Wider),
+                'n' => .Some(.Narrower),
+                't' => .Some(.Taller),
+                's' => .Some(.Shorter),
+                'r' => .Some(.Reset),
+                _ => .None,
+            }
+            if how is .Some(r) {
+                let _ = a.tab_action(.ResizeWindow(r, cells))
+            } else if k.sym.code == XK_ESCAPE || k.sym.code == XK_RETURN || k.sym.code == KP_ENTER || k.sym.code == 'q' {
+                return
+            }
+            a.modal = .Resizing
+        },
+    }
+}
+
+priv fn App.action(mut a: App, action: Action) needs { Machine } {
+    if a.tab_action(action) { return }
+    let i = a.active()
+    let page = std.num.max(a.panes[i].s.t.rows() - 1, 1).to_i64()
+    match action {
+        .Copy => {
+            if a.panes[i].s.marked is .Some(_) { a.set_clipboard(a.panes[i].s.selected_text()) }
+        },
+        .Paste => a.request_paste(),
+        .ScrollLineUp => a.panes[i].s.scroll(1),
+        .ScrollLineDown => a.panes[i].s.scroll(-1),
+        .ScrollPageUp => a.panes[i].s.scroll(page),
+        .ScrollPageDown => a.panes[i].s.scroll(-page),
+        .ScrollHome => a.panes[i].s.scroll_top(),
+        .ScrollEnd => a.panes[i].s.scroll_bottom(),
+        .IncreaseFontSize => a.set_font_size(a.font_size + 1.0),
+        .DecreaseFontSize => a.set_font_size(a.font_size - 1.0),
+        .ResetFontSize => a.set_font_size(a.cfg.font.size),
+        _ => {},
+    }
+}
+
+/// The command that starts a new window of this terminal (before `-e`).
+pub fn App.window_argv(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let exe = std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => "terminal" }
+    // Replaced while running: the new one is at the same place.
+    if exe.ends_with(" (deleted)") { exe = exe[..exe.len() - 10].clone() }
+    let argv: Vec<str> = [exe, "--app-id", a.app_id.clone()]
+    for p in a.passthrough { argv.push(p.clone()) }
+    argv
+}
+
+// Clipboard
+
+pub fn App.set_clipboard(mut a: App, move text: str) needs { Machine } {
+    if a.win.data_manager == 0 || a.win.data_device == 0 { return }
+    let source = a.win.c.child(a.win.data_manager, 0, "wl_data_source", [.New])
+    for m in TEXT_MIMES { a.win.c.send(source, 0, [.Text(m.clone())]) }
+    a.win.c.send(a.win.data_device, 1, [.Obj(source), .Uint(a.serial)])
+    // The old source is told it was replaced, and goes then.
+    a.clipboard = .Some((source, text))
+}
+
+/// Starts receiving an offer as `mime`.
+pub fn App.receive(mut a: App, offer: u64, mime: str, move purpose: Purpose) needs { Machine } {
+    let fds: [i32; 2] = [-1, -1]
+    if Sys.pipe(mut fds, O_CLOEXEC) != 0 { return }
+    a.win.c.send(offer, 1, [.Text(mime.clone()), .Int(fds[1])])
+    // The descriptor is sent with the request; ours goes once it has.
+    let _ = Wl.flush(a.win.c.display)
+    let _ = Sys.close(fds[1])
+    set_nonblocking(fds[0])
+    a.readings.push(Reading { fd: fds[0], data: std.bytes.Bytes.new(), purpose })
+}
+
+pub fn App.offer(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.offers.len() { if a.offers[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Destroys an offer.
+pub fn App.drop_offer(mut a: App, id: u64) needs { Machine } {
+    let .Some(i) = a.offer(id) else { return }
+    let last = a.offers.len() - 1
+    a.offers.swap(i, last)
+    let _ = a.offers.try_pop()
+    a.win.c.end(id, 2)
+}
+
+priv fn App.request_paste(mut a: App) needs { Machine } {
+    if a.clipboard is .Some((_, text)) {
+        a.paste(text.clone())
+        return
+    }
+    let .Some(i) = a.offer(a.selection_offer) else { return }
+    for m in TEXT_MIMES {
+        if a.offers[i].mimes.contains(m) {
+            a.receive(a.selection_offer, m, .Paste)
+            return
+        }
+    }
+}
+
+pub fn App.paste(mut a: App, text: str) needs { Machine } {
+    let i = a.active()
+    a.panes[i].s.scroll_bottom()
+    if a.panes[i].s.t.modes().bracketed_paste {
+        // A pasted ESC could end the bracket early and run commands.
+        a.send_text("\x1b[200~${text.replace("\x1b", "")}\x1b[201~")
+    } else {
+        a.send_text(text.replace("\r\n", "\r").replace("\n", "\r"))
+    }
+}
+
+/// Shows a desktop notification through the notification daemon.
+priv fn notify(title: str, body: str) needs { Machine } {
+    let quote = "'${title.replace("\\", "\\\\").replace("'", "\\'")}'"
+    let quoted = "'${body.replace("\\", "\\\\").replace("'", "\\'")}'"
+    let argv: Vec<str> = [
+        "gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications",
+        "--method", "org.freedesktop.Notifications.Notify", "'terminal'", "0", "'adelmonte-terminal'", quote, quoted, "@as []",
+        "@a{sv} {}", "int32 -1",
+    ]
+    spawn_detached(argv, .None)
+}
+
+// Reading from others
+
+priv fn App.read_program(mut a: App, id: u32) needs { Machine } {
+    let total: u64 = 0
+    let gone = false
+    let data = std.bytes.Bytes.new()
+    while total < READ_MAX {
+        let .Some(i) = a.index(id) else { return }
+        data.clear()
+        match read_some(a.panes[i].pty.fd, READ_MAX, mut a.buf, mut data) {
+            .Data => {
+                total += data.len()
+                a.panes[i].s.feed(data.view_of())
+            },
+            .Later => break,
+            .End => { gone = true; break },
+        }
+    }
+    let .Some(i) = a.index(id) else { return }
+    if total > 0 {
+        for t in 0..a.tabs.len() {
+            if a.tabs[t].id == a.panes[i].tab && t != a.active_tab && !a.tabs[t].activity {
+                a.tabs[t].activity = true
+                a.dirty = true
+            }
+        }
+    }
+    if gone { a.close_pane(id) }
+}
+
+priv fn App.read_other(mut a: App, fd: i32) needs { Machine } {
+    let i: u64 = 0
+    while i < a.readings.len() && a.readings[i].fd != fd { i += 1 }
+    if i == a.readings.len() { return }
+    let done = false
+    loop {
+        match read_some(fd, READ_MAX, mut a.buf, mut a.readings[i].data) {
+            .Data => {
+                // A request is one line, and its sender waits for the answer.
+                if a.readings[i].purpose is .Request {
+                    let d = a.readings[i].data.view_of()
+                    if d[d.len() - 1] == '\n' || d.len() > 65536 { done = true; break }
+                }
+            },
+            .Later => break,
+            .End => { done = true; break },
+        }
+    }
+    if !done { return }
+    let last = a.readings.len() - 1
+    a.readings.swap(i, last)
+    let .Some(r) = a.readings.try_pop() else { return }
+    if r.purpose is .Request {
+        a.answer(r.fd, r.data.view_of())
+        return
+    }
+    let _ = Sys.close(r.fd)
+    let text = std.text.from_utf8_lossy(r.data.view_of())
+    match r.purpose {
+        .Paste => a.paste(text),
+        .Dropped { offer, pane, uris } => a.dropped(offer, pane, uris, text),
+        .DropData { pane, index } => a.drop_data(pane, index, r.data.view_of()),
+        .LinkType(target) => a.open_target(target, text.trim().clone()),
+        .Request => {},
+    }
+}
+
+// Compositor events
+
+priv fn App.event(mut a: App, e: WlEvent) needs { Machine } {
+    let t = e.target
+    if t == a.win.pointer && t != 0 {
+        a.pointer_event(e)
+        return
+    }
+    // Everything else sees the pointer where it is.
+    a.flush_motion()
+    if t == a.win.keyboard && t != 0 {
+        a.keyboard_event(e)
+    } else if t == a.win.frame {
+        a.win.frame = 0
+        Wl.destroy(t)
+        a.frame_pending = false
+    } else if t == a.win.role {
+        a.win.c.send(t, 4, [.Uint(e.uint(0))])
+        a.configure()
+    } else if t == a.win.toplevel {
+        if e.op == 0 {
+            a.want_w = std.num.max(e.int(0), 0).to_u32()
+            a.want_h = std.num.max(e.int(1), 0).to_u32()
+        } else if e.op == 1 {
+            a.exit = true
+        }
+    } else if t == a.win.fractional && t != 0 {
+        a.set_scale(e.uint(0).to_f64() / 120.0)
+    } else if t == a.win.surface {
+        if e.op == 2 && a.win.fractional == 0 { a.set_scale(e.int(0).to_f64()) }
+    } else if t == a.win.shell {
+        a.win.c.send(t, 3, [.Uint(e.uint(0))])
+    } else if t == a.win.seat {
+        if e.op == 0 { a.win.seat_changed(e.uint(0)) }
+    } else if t == a.win.data_device && t != 0 {
+        a.data_device_event(e)
+    } else if a.offer(t) is .Some(i) {
+        if e.op == 0 { a.offers[i].mimes.push(e.text(0) ?? "") } else if e.op == 1 { a.offers[i].actions = e.uint(0) }
+    } else if e.op < 6 {
+        a.source_event(e)
+    }
+}
+
+priv fn App.configure(mut a: App) needs { Machine } {
+    let w = if a.want_w > 0 { a.want_w } else { a.width }
+    let h = if a.want_h > 0 { a.want_h } else { a.height }
+    let changed = !a.configured || w != a.width || h != a.height
+    a.width = w
+    a.height = h
+    a.configured = true
+    if changed { a.relayout() }
+    // A configure must be answered with a commit even while a frame is pending.
+    a.draw()
+}
+
+priv fn App.data_device_event(mut a: App, e: WlEvent) needs { Machine } {
+    match e.op {
+        0 => a.offers.push(Offer { id: e.word(0), mimes: [] }),
+        1 => { if e.word(1) == a.win.surface { a.dnd_enter(e.word(4), e.uint(0), e.fixed(2), e.fixed(3)) } },
+        2 => a.dnd_leave(),
+        3 => a.dnd_motion(e.fixed(1), e.fixed(2)),
+        4 => a.dnd_drop(),
+        5 => {
+            let old = a.selection_offer
+            a.selection_offer = e.word(0)
+            if old != 0 { a.drop_offer(old) }
+        },
+        _ => {},
+    }
+}
+
+/// An event of something we offer: the clipboard or a drag.
+priv fn App.source_event(mut a: App, e: WlEvent) needs { Machine } {
+    if a.clipboard is .Some((source, text)) && source == e.target {
+        if e.op == 1 {
+            let fd = e.int(e.after(0))
+            a.write_to(fd, std.bytes.of_str(text))
+        } else if e.op == 2 {
+            a.clipboard = .None
+            a.win.c.end(e.target, 1)
+        }
+        return
+    }
+    if e.op == 1 {
+        let fd = e.int(e.after(0))
+        if !a.drag_send(e.target, e.text(0) ?? "", fd) {
+            let _ = Sys.close(fd)
+        }
+        return
+    }
+    a.drag_event(e)
+}
+
+/// Writes all of `data` to a descriptor as it is taken, then closes it.
+pub fn App.write_to(mut a: App, fd: i32, data: [u8]) needs { Machine } {
+    set_nonblocking(fd)
+    let out = Outgoing.new(fd)
+    out.push(data)
+    if out.is_empty() { let _ = Sys.close(fd) } else { a.writings.push(out) }
+}
+
+priv fn App.keyboard_event(mut a: App, e: WlEvent) needs { Machine } {
+    match e.op {
+        0 => a.kb.load(e.int(1), e.uint(2).to_u64()),
+        1 => {
+            a.serial = e.uint(0)
+            a.focused = true
+            let i = a.active()
+            a.panes[i].bell = false
+            if a.panes[i].s.t.modes().focus_events { a.send_text("\x1b[I") }
+            a.reset_blink()
+            a.dirty = true
+        },
+        2 => {
+            a.focused = false
+            a.repeating = .None
+            if a.panes[a.active()].s.t.modes().focus_events { a.send_text("\x1b[O") }
+            a.dirty = true
+        },
+        3 => {
+            a.serial = e.uint(0)
+            let code = e.uint(2)
+            if e.uint(3) == 1 {
+                a.key(code, .Press)
+                if a.repeat_rate > 0 && a.kb.repeats(code) { a.repeating = .Some((code, a.now + a.repeat_delay.to_u64() * MS)) }
+            } else {
+                if a.repeating is .Some((c, _)) && c == code { a.repeating = .None }
+                a.key(code, .Release)
+            }
+        },
+        4 => a.kb.modifiers(e.uint(1), e.uint(2), e.uint(3), e.uint(4)),
+        5 => {
+            a.repeat_rate = e.uint(0)
+            a.repeat_delay = e.uint(1)
+        },
+        _ => {},
+    }
+}
+
+priv fn App.pointer_event(mut a: App, e: WlEvent) needs { Machine } {
+    match e.op {
+        0 => {
+            a.win.entered = e.uint(0)
+            a.win.set_cursor(CURSOR_TEXT)
+            a.icon = CURSOR_TEXT
+            a.px = e.fixed(2)
+            a.py = e.fixed(3)
+            a.moved = true
+        },
+        1 => {
+            a.moved = false
+            a.pointer_lost()
+        },
+        2 => {
+            a.px = e.fixed(1)
+            a.py = e.fixed(2)
+            a.moved = true
+        },
+        3 => {
+            a.serial = e.uint(0)
+            a.moved = true
+            a.flush_motion()
+            let button = e.uint(2)
+            let pressed = e.uint(3) == 1
+            if button == BTN_LEFT && !pressed { a.dnd_release() }
+            a.pointer_button(button, pressed)
+        },
+        4 => {
+            if e.uint(1) == 0 {
+                a.axis.distance += e.fixed(2)
+                a.axis.any = true
+            }
+        },
+        5 => a.pointer_frame(),
+        7 => {
+            if e.uint(1) == 0 {
+                a.axis.stop = true
+                a.axis.any = true
+            }
+        },
+        8 => {
+            if e.uint(0) == 0 {
+                a.axis.steps += e.int(1) * 120
+                a.axis.any = true
+            }
+        },
+        9 => {
+            if e.uint(0) == 0 {
+                a.axis.steps += e.int(1)
+                a.axis.any = true
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn App.pointer_frame(mut a: App) needs { Machine } {
+    if !a.axis.any { return }
+    a.flush_motion()
+    let x = a.axis
+    a.axis = Axis {}
+    let lines: i64 = 0
+    if x.steps != 0 {
+        a.scroll_acc -= x.steps.to_f64() / 120.0 * a.cfg.mouse.wheel_scroll_multiplier.to_f64()
+    } else if x.distance != 0.0 {
+        // Touchpads: kitty-compatible units, a tenth of the reported distance times the
+        // multiplier, in pixels.
+        a.scroll_acc -= x.distance / 10.0 * a.cfg.mouse.touch_scroll_multiplier.to_f64() / a.fonts.metrics.cell_h.to_f64()
+    }
+    let whole = std.f64.trunc(a.scroll_acc)
+    a.scroll_acc -= whole
+    lines = whole.to_i64()
+    if x.stop || (x.steps != 0 && lines != 0 && x.distance == 0.0) { a.scroll_acc = 0.0 }
+    a.wheel(lines)
+}
+
+priv fn App.flush_motion(mut a: App) needs { Machine } {
+    if !a.moved { return }
+    a.moved = false
+    a.pointer_motion()
+    a.dnd_pointer_motion()
+}
+
+// Running
+
+priv fn default_shell() -> str needs { std.sys.Env } {
+    let s = std.sys.Env.var("SHELL") ?? ""
+    if s.is_empty() { "/bin/sh" } else { s }
+}
+
+priv fn load_background(path: str) -> Option<Pixels> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    decode_image(data)
+}
+
+pub fn run(move o: Options) needs { Machine } fails { Failure } {
+    quiet_signals()
+    let cfg = o.config
+    let errors: Vec<str> = []
+    if !o.config_error.is_empty() { errors.push(o.config_error.clone()) }
+    let shell = if cfg.shell.is_empty() { default_shell() } else { cfg.shell.clone() }
+    let command: Vec<str> = if o.command.is_empty() { [shell.clone()] } else { o.command.clone() }
+    let first_title = o.title ?? base_name(command[0])
+    let (w, h) = (std.num.max(cfg.window.width, 1), std.num.max(cfg.window.height, 1))
+    let win = Window.open(o.app_id, first_title, w, h, std.sys.Env.var("XDG_ACTIVATION_TOKEN") ?? "")?
+    let fonts = Fonts.open(cfg.font, cfg.font.size, 1.0) catch { FontError { message } => fail Failure { message } }
+    let r = Renderer.open(.Window { display: win.c.display, window: win.egl_window() }, w, h) catch {
+        RenderError { message } => fail Failure { message }
+    }
+    if !cfg.window.background_image.is_empty() {
+        let path = expand_home(cfg.window.background_image, std.sys.Env.var("HOME") ?? "")
+        if load_background(path) is .Some(p) {
+            r.set_background(p.w, p.h, p.data)
+        } else {
+            errors.push("background-image: $path: not a readable PNG")
+        }
+    }
+    let bindings = Bindings.new(cfg.keys, mut errors)
+    let locale = ""
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] { if locale.is_empty() { locale = std.sys.Env.var(name) ?? "" } }
+    let here = std.sys.Fs.read_link("/proc/self/cwd") catch { std.sys.IoError { .. } => "" }
+    let start_dir: Option<str> = if o.directory is .Some(d) { .Some(d.clone()) } else if here.is_empty() { .None } else { .Some(here) }
+    let now = std.sys.Clock.now()
+    let a = App {
+        win, kb: Keyboard.new(if locale.is_empty() { "C" } else { locale }), r, fonts, bindings, panes: [], tabs: [], tab_history: [],
+        tab_hits: [], shell: [shell], start_dir, font_size: cfg.font.size, width: w, height: h, title_locked: o.title is .Some(_),
+        consumed: [], cell: (0, 0), now, last_input: now, last_draw: now, offers: [], readings: [], writings: [], dnd: Dnd.new(), cfg,
+        app_id: o.app_id.clone(), passthrough: o.passthrough.clone(), buf: Vec.filled(65536, 0),
+    }
+    a.listen(mut errors)
+    let m = a.fonts.metrics
+    let edge = 2 * (std.f32.round(a.cfg.window.padding).to_u32() + std.f32.round(a.cfg.window.margin).to_u32())
+    let cols = std.num.max((w - std.num.min(edge, w)) / m.cell_w, 1).to_u64()
+    let rows = std.num.max((h - std.num.min(edge, h)) / m.cell_h, 1).to_u64()
+    let s = a.new_session(cols, rows)
+    for e in errors {
+        std.sys.Stdio.eprintln("terminal: $e")
+        s.feed(std.bytes.of_str("\x1b[31mterminal: ${e.replace("\n", "\r\n")}\x1b[0m\r\n"))
+    }
+    let id = a.spawn_pane(s, command, o.directory)?
+    if o.title is .Some(t) { a.panes[0].title = t.clone() }
+    let tab = a.new_tab(id)
+    a.tab_history.push(tab.id)
+    a.tabs.push(tab)
+    a.main_loop()
+    if !a.socket.is_empty() { std.sys.Fs.remove(a.socket) catch { std.sys.IoError { .. } => {} } }
+    for p in a.panes { p.pty.close() }
+    a.r.close()
+    Wl.disconnect(a.win.c.display)
+}
+
+/// Milliseconds until the next thing that happens by itself; -1 for never.
+priv fn App.patience(a: App) -> i32 {
+    let next = earlier(earlier(a.blink_at, a.fade_at), a.sync_at)
+    if a.repeating is .Some((_, at)) { next = earlier(next, .Some(at)) }
+    let .Some(at) = next else { return -1 }
+    if at <= a.now { 0 } else { ((at - a.now + MS - 1) / MS).to_i32() }
+}
+
+priv fn App.timers(mut a: App) needs { Machine } {
+    if a.blink_at is .Some(t) && a.now >= t { a.blink() }
+    if a.fade_at is .Some(t) && a.now >= t { a.fade_at = .None }
+    if a.sync_at is .Some(t) && a.now >= t {
+        a.sync_at = .None
+        a.dirty = true
+    }
+    if a.repeating is .Some((code, t)) && a.now >= t {
+        a.repeating = .Some((code, std.num.max(t + 1000 * MS / a.repeat_rate.to_u64(), a.now)))
+        a.key(code, .Repeat)
+    }
+}
+
+priv fn App.main_loop(mut a: App) needs { Machine } {
+    let waits = Waits.new()
+    let display = a.win.c.display
+    while !a.exit {
+        // Events already read are handled before waiting for more.
+        while Wl.prepare_read(display) != 0 { let _ = Wl.dispatch_pending(display) }
+        let queued = a.win.c.take()
+        let flushed = Wl.flush(display)
+        waits.clear()
+        let _ = waits.add(Wl.get_fd(display), if flushed < 0 { POLLIN | POLLOUT } else { POLLIN })
+        let programs: Vec<(u32, u64)> = []
+        for p in a.panes { programs.push((p.id, waits.add(p.pty.fd, if p.pty.out.is_empty() { POLLIN } else { POLLIN | POLLOUT }))) }
+        let others: Vec<(i32, u64)> = []
+        for r in a.readings { others.push((r.fd, waits.add(r.fd, POLLIN))) }
+        let writers: Vec<(i32, u64)> = []
+        for w in a.writings { writers.push((w.fd, waits.add(w.fd, POLLOUT))) }
+        let door = if a.listener >= 0 { waits.add(a.listener, POLLIN) } else { std.u64.MAX }
+        a.now = std.sys.Clock.now()
+        waits.wait(if queued.is_empty() { a.patience() } else { 0 })
+        a.now = std.sys.Clock.now()
+        if waits.ready(0) & (POLLIN | POLLGONE) != 0 { let _ = Wl.read_events(display) } else { Wl.cancel_read(display) }
+        let _ = Wl.dispatch_pending(display)
+        for e in queued { a.event(e) }
+        for e in a.win.c.take() { a.event(e) }
+        a.flush_motion()
+        if a.win.c.failed() { return }
+        for (id, i) in programs {
+            let got = waits.ready(i)
+            if got & POLLOUT != 0 && a.index(id) is .Some(k) { let _ = a.panes[k].pty.out.flush() }
+            if got & (POLLIN | POLLGONE) != 0 { a.read_program(id) }
+            if a.exit { return }
+        }
+        for (fd, i) in others { if waits.ready(i) != 0 { a.read_other(fd) } }
+        for (fd, i) in writers { if waits.ready(i) != 0 { a.write_more(fd) } }
+        if waits.ready(door) != 0 { a.accept_requests() }
+        a.timers()
+        a.after_events()
+    }
+}
+
+priv fn App.write_more(mut a: App, fd: i32) needs { Machine } {
+    let i: u64 = 0
+    while i < a.writings.len() && a.writings[i].fd != fd { i += 1 }
+    if i == a.writings.len() { return }
+    let alive = a.writings[i].flush()
+    if alive && !a.writings[i].is_empty() { return }
+    let last = a.writings.len() - 1
+    a.writings.swap(i, last)
+    let _ = a.writings.try_pop()
+    let _ = Sys.close(fd)
+}

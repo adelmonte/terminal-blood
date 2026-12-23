@@ -1,0 +1,596 @@
+/// Tabs of windows (panes): starting and closing them, focus, layouts and the tab bar.
+namespace terminal
+
+/// The width of text, in cells.
+pub fn text_width(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += char_width(c).to_u64() }
+    n
+}
+
+/// WCAG contrast ratio, as kitty uses to pick the soft separator's color.
+priv fn contrast(a: vt.Rgb, b: vt.Rgb) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b))
+    (fmax(la, lb) + 0.05) / (fmin(la, lb) + 0.05)
+}
+
+priv fn luminance(c: vt.Rgb) -> f32 { 0.2126 * linear_channel(c.r) + 0.7152 * linear_channel(c.g) + 0.0722 * linear_channel(c.b) }
+
+priv fn linear_channel(v: u8) -> f32 {
+    let x = v.to_f32() / 255.0
+    if x <= 0.03928 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// Where window `id` is: its own place, or for a window under an overlay, the overlay's
+/// (overlays: (under, over) pairs). None if it is hidden.
+priv fn region_of(rects: [(u32, Rect)], overlays: [(u32, u32)], id: u32) -> Option<Rect> {
+    let at = id
+    for _ in 0..=overlays.len() {
+        for r in rects { if r.0 == at { return .Some(r.1) } }
+        let over: Option<u32> = .None
+        for o in overlays { if o.0 == at { over = .Some(o.1) } }
+        let .Some(next) = over else { return .None }
+        at = next
+    }
+    .None
+}
+
+/// Moves `id` to the end of a history.
+priv fn latest(mut history: Vec<u32>, id: u32) {
+    forget(mut history, id)
+    history.push(id)
+}
+
+priv fn forget(mut history: Vec<u32>, id: u32) { history = history.filter { h => h != id } }
+
+pub fn App.tab_index(a: App, id: u32) -> Option<u64> {
+    for i in 0..a.tabs.len() { if a.tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The windows of a tab, the overlaid ones too.
+priv fn App.members(a: App, tab: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in a.panes { if p.tab == tab { out.push(p.id) } }
+    out
+}
+
+pub fn App.tab_title(a: App, t: u64) -> str {
+    if a.tabs[t].title is .Some(title) { return title.clone() }
+    if a.index(a.tabs[t].active) is .Some(i) { a.panes[i].title.clone() } else { "" }
+}
+
+priv fn App.tab_bar_rect(a: App) -> Option<Rect> {
+    if a.tabs.len() < std.num.max(a.cfg.tab_bar.min_tabs, 1) { return .None }
+    let h = a.fonts.metrics.cell_h.to_f32()
+    .Some(Rect { x: 0.0, y: if a.cfg.tab_bar.bottom { a.r.height.to_f32() - h } else { 0.0 }, w: a.r.width.to_f32(), h })
+}
+
+/// The part of the window the tabs' windows share, in device pixels.
+pub fn App.content(a: App) -> Rect {
+    let whole = Rect { x: 0.0, y: 0.0, w: a.r.width.to_f32(), h: a.r.height.to_f32() }
+    let .Some(bar) = a.tab_bar_rect() else { return whole }
+    Rect { y: if a.cfg.tab_bar.bottom { 0.0 } else { bar.h }, h: whole.h - bar.h, ..whole }
+}
+
+priv fn App.margin_px(a: App) -> f32 { std.f64.round(a.cfg.window.margin.to_f64() * a.scale).to_f32() }
+
+priv fn App.border_px(a: App) -> f32 {
+    let b = a.cfg.window.border_width.to_f64() * a.scale
+    if b <= 0.0 { 0.0 } else { fmax(std.f64.round(b).to_f32(), 1.0) }
+}
+
+/// Whether a tab draws borders: only between several windows.
+priv fn App.borders(a: App, t: u64) -> bool {
+    a.members(a.tabs[t].id).len() > 1 && !(a.tabs[t].layout.kind is .Stack) && a.border_px() > 0.0
+}
+
+/// Places every window of every tab and sizes its terminal.
+pub fn App.layout_panes(mut a: App) needs { Machine } {
+    let m = a.fonts.metrics
+    let content = a.content()
+    let pad = a.pad_px()
+    for t in 0..a.tabs.len() {
+        let rects = a.tabs[t].layout.rects(content, a.tabs[t].active)
+        let edge = a.margin_px() + if a.borders(t) { a.border_px() } else { 0.0 }
+        let id = a.tabs[t].id
+        let overlays: Vec<(u32, u32)> = []
+        for p in a.panes { if p.tab == id && p.overlay_for is .Some(under) { overlays.push((under, p.id)) } }
+        for i in 0..a.panes.len() {
+            if a.panes[i].tab != id { continue }
+            let place = region_of(rects, overlays, a.panes[i].id) ?? content
+            let inner = place.inset(edge)
+            a.panes[i].place = place
+            a.panes[i].inner = inner
+            let cols = fmax(std.f32.floor((inner.w - 2.0 * pad) / m.cell_w.to_f32()), 1.0).to_u64()
+            let rows = fmax(std.f32.floor((inner.h - 2.0 * pad) / m.cell_h.to_f32()), 1.0).to_u64()
+            if a.panes[i].s.resize(rows, cols, m.cell_w, m.cell_h) { a.panes[i].pty.resize(cols, rows, m.cell_w, m.cell_h) }
+            a.panes[i].s.dirty = true
+        }
+    }
+    a.dirty = true
+}
+
+pub fn App.new_session(a: App, cols: u64, rows: u64) -> Session { Session.new(rows, cols, a.cfg) }
+
+/// Starts `command` in a new window (not yet in a tab) and returns its id.
+pub fn App.spawn_pane(mut a: App, move s: Session, command: [str], dir: Option<str>) -> u32 needs { Machine } fails { Failure } {
+    let m = a.fonts.metrics
+    let id = a.next_id
+    a.next_id += 1
+    let vars: Vec<(str, str)> = [("TERMINAL_WINDOW_ID", "$id")]
+    if !a.socket.is_empty() { vars.push(("TERMINAL_LISTEN_ON", a.socket.clone())) }
+    let (cols, rows) = (s.t.cols(), s.t.rows())
+    let _ = s.resize(rows, cols, m.cell_w, m.cell_h)
+    let pty = Pty.open(command, dir, vars, cols, rows, m.cell_w, m.cell_h) catch {
+        Failure { message } => fail Failure { message: "cannot run ${command[0]}: $message" }
+    }
+    let none = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    a.panes.push(Pane { id, tab: 0, s, pty, title: base_name(command[0]), place: none, inner: none })
+    id
+}
+
+/// Makes a tab of window `id`.
+pub fn App.new_tab(mut a: App, id: u32) -> Tab {
+    let layout = Layout.new(if a.cfg.enabled_layouts.is_empty() { .Splits } else { a.cfg.enabled_layouts[0] })
+    layout.insert(id, .None, true)
+    let tab = a.next_id
+    a.next_id += 1
+    if a.index(id) is .Some(i) { a.panes[i].tab = tab }
+    Tab { id: tab, layout, active: id, history: [id] }
+}
+
+/// Tells a window's program about its focus.
+priv fn App.send_focus(mut a: App, id: u32, focused: bool) needs { Machine } {
+    let .Some(i) = a.index(id) else { return }
+    if a.panes[i].s.t.modes().focus_events { a.panes[i].pty.out.push(std.bytes.of_str(if focused { "\x1b[I" } else { "\x1b[O" })) }
+}
+
+/// Focuses window `id` of the active tab.
+pub fn App.set_active_pane(mut a: App, id: u32) needs { Machine } {
+    let t = a.active_tab
+    let old = a.tabs[t].active
+    let .Some(i) = a.index(id) else { return }
+    if old == id || a.panes[i].tab != a.tabs[t].id { return }
+    a.tabs[t].active = id
+    latest(mut a.tabs[t].history, id)
+    if a.focused {
+        a.send_focus(old, false)
+        a.send_focus(id, true)
+        a.panes[i].bell = false
+    }
+    a.panes[i].trail = .None
+    a.focus_changed()
+}
+
+priv fn App.set_active_tab(mut a: App, t: u64) needs { Machine } {
+    if t == a.active_tab || t >= a.tabs.len() { return }
+    if a.focused { a.send_focus(a.active_id(), false) }
+    a.enter_tab(t)
+}
+
+/// Makes tab `t` the active one (the previous one is gone or told it lost focus).
+priv fn App.enter_tab(mut a: App, t: u64) needs { Machine } {
+    a.active_tab = t
+    a.tabs[t].activity = false
+    latest(mut a.tab_history, a.tabs[t].id)
+    let i = a.active()
+    if a.focused {
+        a.send_focus(a.active_id(), true)
+        a.panes[i].bell = false
+    }
+    a.panes[i].trail = .None
+    a.focus_changed()
+}
+
+priv fn App.focus_changed(mut a: App) needs { Machine } {
+    a.hover = .None
+    a.selecting = false
+    a.held = 0
+    if !a.title_locked { a.win.set_title(a.panes[a.active()].title) }
+    a.reset_blink()
+    a.layout_panes()
+}
+
+/// Closes window `id`.
+pub fn App.close_pane(mut a: App, id: u32) needs { Machine } {
+    let .Some(i) = a.index(id) else { return }
+    // The last window: the terminal quits with it in place.
+    if a.panes.len() == 1 {
+        a.exit = true
+        return
+    }
+    a.dnd_forget(id)
+    let .Some(t) = a.tab_index(a.panes[i].tab) else { return }
+    // An overlay gives its place back to the window under it.
+    let under = a.panes[i].overlay_for
+    if under is .Some(u) && a.index(u) is .None { under = .None }
+    a.remove_pane(i)
+    if under is .Some(u) { a.tabs[t].layout.replace(id, u) } else { a.tabs[t].layout.remove(id) }
+    // What was over it is now over what it was over.
+    for k in 0..a.panes.len() { if a.panes[k].overlay_for == .Some(id) { a.panes[k].overlay_for = under } }
+    forget(mut a.tabs[t].history, id)
+    let left = a.members(a.tabs[t].id)
+    if left.is_empty() {
+        a.close_tab(t)
+        return
+    }
+    if a.tabs[t].active == id {
+        let n = a.tabs[t].history.len()
+        let next = under ?? if n > 0 { a.tabs[t].history[n - 1] } else { left[0] }
+        latest(mut a.tabs[t].history, next)
+        a.tabs[t].active = next
+        if t == a.active_tab {
+            if a.focused { a.send_focus(next, true) }
+            a.focus_changed()
+            return
+        }
+    }
+    a.layout_panes()
+}
+
+priv fn App.remove_pane(mut a: App, i: u64) needs { Machine } {
+    a.panes[i].pty.close()
+    try { let _ = a.panes.remove(i)? } catch { NotFound { .. } => {} }
+}
+
+pub fn App.close_tab(mut a: App, t: u64) needs { Machine } {
+    if a.tabs.len() == 1 {
+        a.exit = true
+        return
+    }
+    let was_active = t == a.active_tab
+    let active_id = a.tabs[a.active_tab].id
+    let id = a.tabs[t].id
+    for p in a.members(id) {
+        a.dnd_forget(p)
+        if a.index(p) is .Some(i) { a.remove_pane(i) }
+    }
+    try { let _ = a.tabs.remove(t)? } catch { NotFound { .. } => {} }
+    forget(mut a.tab_history, id)
+    if was_active {
+        let next = std.num.min(t, a.tabs.len() - 1)
+        let n = a.tab_history.len()
+        if n > 0 { next = a.tab_index(a.tab_history[n - 1]) ?? next }
+        a.enter_tab(next)
+    } else {
+        a.active_tab = a.tab_index(active_id) ?? 0
+        a.layout_panes()
+    }
+}
+
+/// The directory, or the ssh command, of the active window's program.
+priv fn App.current_target(a: App) -> (Option<str>, Vec<str>) needs { Machine } {
+    let .Some((cwd, args)) = a.panes[a.active()].pty.foreground() else { return (a.start_dir.clone(), []) }
+    if !args.is_empty() && base_name(args[0]) == "ssh" { return (.None, args) }
+    (.Some(cwd), [])
+}
+
+priv fn App.launch(mut a: App, l: Launch) needs { Machine } {
+    let none: Vec<str> = []
+    let (dir, again) = if l.cwd { a.current_target() } else { (a.start_dir.clone(), none) }
+    let command = if l.command.is_empty() { again } else { l.command.clone() }
+    if l.kind is .OsWindow {
+        let argv = a.window_argv()
+        if dir is .Some(d) {
+            argv.push("-d")
+            argv.push(d.clone())
+        }
+        if !command.is_empty() {
+            argv.push("-e")
+            for c in command { argv.push(c.clone()) }
+        }
+        spawn_detached(argv, .None)
+        return
+    }
+    if command.is_empty() { command = a.shell.clone() }
+    if l.kind is .Overlay {
+        a.open_overlay(a.active_id(), command, dir)
+        return
+    }
+    let i = a.active()
+    let s = a.new_session(a.panes[i].s.t.cols(), a.panes[i].s.t.rows())
+    let id = a.spawn_pane(s, command, dir) catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("terminal: $message")
+            return
+        }
+    }
+    if l.kind is .Tab {
+        let tab = a.new_tab(id)
+        let at = a.active_tab + 1
+        a.tabs.insert(at, tab) catch { NotFound { .. } => {} }
+        a.set_active_tab(at)
+        return
+    }
+    let place = a.panes[i].place
+    let side = match l.location {
+        .Vsplit | .After => true,
+        .Hsplit => false,
+        .Split => place.w >= place.h,
+    }
+    let t = a.active_tab
+    let cur = a.tabs[t].active
+    if a.index(id) is .Some(k) { a.panes[k].tab = a.tabs[t].id }
+    a.tabs[t].layout.insert(id, .Some(cur), side)
+    a.set_active_pane(id)
+}
+
+/// Runs `command` over window `base` (or over the overlay already on it) until it exits.
+pub fn App.open_overlay(mut a: App, base: u32, command: [str], dir: Option<str>) needs { Machine } {
+    let top = base
+    loop {
+        let over: Option<u32> = .None
+        for p in a.panes { if p.overlay_for == .Some(top) { over = .Some(p.id) } }
+        let .Some(o) = over else { break }
+        top = o
+    }
+    let .Some(i) = a.index(top) else { return }
+    let .Some(t) = a.tab_index(a.panes[i].tab) else { return }
+    let s = a.new_session(a.panes[i].s.t.cols(), a.panes[i].s.t.rows())
+    let id = a.spawn_pane(s, command, dir) catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("terminal: $message")
+            return
+        }
+    }
+    if a.index(id) is .Some(k) {
+        a.panes[k].tab = a.tabs[t].id
+        a.panes[k].overlay_for = .Some(top)
+    }
+    a.tabs[t].layout.replace(top, id)
+    if a.tabs[t].active != top {
+        a.layout_panes()
+    } else if t == a.active_tab {
+        a.set_active_pane(id)
+    } else {
+        a.tabs[t].active = id
+        a.tabs[t].history.push(id)
+        a.layout_panes()
+    }
+}
+
+/// Runs a window, tab or layout action; false if `action` is not one.
+pub fn App.tab_action(mut a: App, action: Action) -> bool needs { Machine } {
+    let t = a.active_tab
+    let ids = a.tabs[t].layout.ids()
+    let cur = a.tabs[t].active
+    let at = index_of(ids, cur) ?? 0
+    let n = ids.len()
+    let ntabs = a.tabs.len()
+    match action {
+        .Launch(l) => a.launch(l),
+        .CloseWindow => a.close_pane(cur),
+        .NextWindow => a.set_active_pane(ids[(at + 1) % n]),
+        .PreviousWindow => a.set_active_pane(ids[(at + n - 1) % n]),
+        .NthWindow(k) => { if k <= n { a.set_active_pane(ids[k - 1]) } },
+        .NeighboringWindow(dir) => { if neighbor(a.visible(), cur, dir) is .Some(id) { a.set_active_pane(id) } },
+        .MoveWindow(dir) => { if neighbor(a.visible(), cur, dir) is .Some(id) { a.swap_panes(cur, id) } },
+        .MoveWindowForward => a.swap_panes(cur, ids[(at + 1) % n]),
+        .MoveWindowBackward => a.swap_panes(cur, ids[(at + n - 1) % n]),
+        .MoveWindowToTop => a.swap_panes(cur, ids[0]),
+        .ResizeWindow(how, cells) => {
+            let m = a.fonts.metrics
+            let cell = if how is .Taller || how is .Shorter { m.cell_h } else { m.cell_w }
+            let content = a.content()
+            if a.tabs[t].layout.resize(cur, how, cells.to_f32() * cell.to_f32(), content) { a.layout_panes() }
+        },
+        .NextLayout => {
+            let kinds = a.cfg.enabled_layouts.clone()
+            if kinds.is_empty() { return true }
+            let next: u64 = 0
+            for i in 0..kinds.len() { if kinds[i] == a.tabs[t].layout.kind { next = (i + 1) % kinds.len(); break } }
+            a.tabs[t].layout.kind = kinds[next]
+            a.layout_panes()
+        },
+        .CloseTab => a.close_tab(t),
+        .NextTab => a.set_active_tab((t + 1) % ntabs),
+        .PreviousTab => a.set_active_tab((t + ntabs - 1) % ntabs),
+        .MoveTabForward => a.move_tab(1),
+        .MoveTabBackward => a.move_tab(ntabs - 1),
+        .GotoTab(k) => a.set_active_tab(k - 1),
+        .SetTabTitle => {
+            a.modal = .TabTitle(a.tab_title(t))
+            a.dirty = true
+        },
+        .StartResizingWindow => {
+            a.modal = .Resizing
+            a.dirty = true
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.swap_panes(mut a: App, x: u32, y: u32) needs { Machine } {
+    if x == y { return }
+    a.tabs[a.active_tab].layout.swap(x, y)
+    a.layout_panes()
+}
+
+priv fn App.move_tab(mut a: App, by: u64) {
+    let to = (a.active_tab + by) % a.tabs.len()
+    if to != a.active_tab { a.tabs.swap(a.active_tab, to) }
+    a.active_tab = to
+    a.dirty = true
+}
+
+/// The window of the active tab under a point (device pixels).
+pub fn App.pane_at(a: App, x: f32, y: f32) -> Option<u32> {
+    for v in a.visible() { if v.1.contains(x, y) { return .Some(v.0) } }
+    .None
+}
+
+/// Handles a press on the tab bar; false if (x, y) is not on it.
+pub fn App.tab_bar_press(mut a: App, x: f32, y: f32, button: u32) -> bool needs { Machine } {
+    if !a.on_tab_bar(x, y) { return false }
+    let hit: Option<u64> = .None
+    for h in a.tab_hits { if x >= h.x0 && x < h.x1 { hit = a.tab_index(h.tab) } }
+    if hit is .Some(t) {
+        if button == BTN_LEFT { a.set_active_tab(t) } else if button == BTN_MIDDLE { a.close_tab(t) }
+    }
+    true
+}
+
+pub fn App.on_tab_bar(a: App, x: f32, y: f32) -> bool { if a.tab_bar_rect() is .Some(b) { b.contains(x, y) } else { false } }
+
+/// Borders and the tab bar.
+pub fn App.decorations(mut a: App) -> Vec<Drawn> {
+    let shapes: Vec<Drawn> = []
+    let c = a.cfg.colors
+    let t = a.active_tab
+    if a.borders(t) {
+        let b = a.border_px()
+        for v in a.tabs[t].layout.rects(a.content(), a.tabs[t].active) {
+            let .Some(i) = a.index(v.0) else { continue }
+            let color = if v.0 == a.tabs[t].active {
+                c.active_border ?? rgb(0x00ff00)
+            } else if a.panes[i].bell {
+                c.bell_border ?? rgb(0xff5a00)
+            } else {
+                c.inactive_border ?? rgb(0xcccccc)
+            }
+            let r = v.1.inset(a.margin_px())
+            shapes.push(.Fill(Rect { h: b, ..r }, color))
+            shapes.push(.Fill(Rect { y: r.y + r.h - b, h: b, ..r }, color))
+            shapes.push(.Fill(Rect { w: b, ..r }, color))
+            shapes.push(.Fill(Rect { x: r.x + r.w - b, w: b, ..r }, color))
+        }
+    }
+    if a.tab_bar_rect() is .Some(bar) { a.tab_bar(bar, mut shapes) }
+    a.modal_bar(mut shapes)
+    shapes
+}
+
+/// The tab title prompt or the resizing help, across the top of the active window.
+priv fn App.modal_bar(a: App, mut shapes: Vec<Drawn>) {
+    let text = match a.modal {
+        .Nothing => return,
+        .TabTitle(s) => " Tab title: $s",
+        .Resizing => " Resize: w wider, n narrower, t taller, s shorter, r reset (ctrl: twice as far), Esc done",
+    }
+    let fg = a.cfg.colors.active_tab_foreground ?? rgb(0)
+    let bg = a.cfg.colors.active_tab_background ?? rgb(0xeeeeee)
+    let m = a.fonts.metrics
+    let r = a.panes[a.active()].inner
+    let h = m.cell_h.to_f32()
+    let end = r.x + text_width(text).to_f32() * m.cell_w.to_f32()
+    shapes.push(.Fill(Rect { h, ..r }, bg))
+    shapes.push(.Text { x: r.x, y: r.y, text, color: fg })
+    if a.modal is .TabTitle(_) {
+        shapes.push(.Fill(Rect { x: end, y: r.y, w: fmax(std.f32.round(a.scale.to_f32() * 1.5), 1.0), h }, fg))
+    }
+}
+
+/// The divider between windows of the active tab under (x, y) device pixels.
+pub fn App.divider_at(a: App, x: f32, y: f32) -> Option<Divider> {
+    let layout = a.tabs[a.active_tab].layout
+    if layout.ids().len() < 2 { return .None }
+    let reach = a.margin_px() + a.border_px() + fmax(3.0 * a.scale.to_f32(), 3.0)
+    let best: Option<Divider> = .None
+    let nearest = reach
+    for d in layout.dividers(a.content()) {
+        let (across, along) = if d.vertical { (x, y) } else { (y, x) }
+        let far = std.f32.abs(across - d.pos)
+        if far > nearest || along < d.from || along >= d.to { continue }
+        if best is .Some(_) && far == nearest { continue }
+        best = .Some(d)
+        nearest = far
+    }
+    best
+}
+
+pub fn App.drag_divider(mut a: App, handle: Handle, pos: f32) needs { Machine } {
+    let content = a.content()
+    a.tabs[a.active_tab].layout.drag(handle, pos, content)
+    a.layout_panes()
+}
+
+/// A piece of a tab's label.
+struct LabelRun {
+    text: str
+    color: vt.Rgb
+}
+
+/// kitty's powerline tab bar.
+priv fn App.tab_bar(mut a: App, bar: Rect, mut shapes: Vec<Drawn>) {
+    let c = a.cfg.colors
+    let t = a.panes[a.active()].s.t
+    let bar_bg = c.tab_bar_background ?? t.palette_color(.Background)
+    let active_fg = c.active_tab_foreground ?? rgb(0)
+    let active_bg = c.active_tab_background ?? rgb(0xeeeeee)
+    let inactive_fg = c.inactive_tab_foreground ?? rgb(0x444444)
+    let inactive_bg = c.inactive_tab_background ?? rgb(0x999999)
+    let red = t.palette_color(.Palette(1))
+    let cw = a.fonts.metrics.cell_w.to_f32()
+    let ncols = std.f32.floor(bar.w / cw).to_u64()
+    shapes.push(.Fill(bar, bar_bg))
+    let count = a.tabs.len()
+    let max_len = std.num.max(ncols / count, 1)
+    let x: u64 = 0
+    let hits: Vec<TabHit> = []
+    for i in 0..count {
+        if x >= ncols { break }
+        let on = i == a.active_tab
+        let (fg, bg) = if on { (active_fg, active_bg) } else { (inactive_fg, inactive_bg) }
+        let last = i + 1 == count
+        let next_bg = if last { bar_bg } else if i + 1 == a.active_tab { active_bg } else { inactive_bg }
+        let soft = !last && next_bg == bg
+        let start = x
+        let lead: u64 = if x == 0 { 1 } else { 2 }
+        let marks = ""
+        if !on {
+            for p in a.panes { if p.tab == a.tabs[i].id && p.bell { marks = a.cfg.tab_bar.bell_symbol.clone(); break } }
+            if a.tabs[i].activity { marks.push(a.cfg.tab_bar.activity_symbol) }
+        }
+        let title = a.tab_title(i)
+        // Room for the title within this tab's share, an ellipsis replacing what doesn't fit.
+        let room = std.num.max(max_len - std.num.min(lead, max_len), 1)
+        let whole = text_width(marks) + text_width(title)
+        let limit = if whole > room { room - 1 } else { room }
+        let (shown_marks, used) = fit(marks, limit)
+        let (shown_title, _) = fit(title, limit - used)
+        let runs: Vec<LabelRun> = []
+        if x == 0 { runs.push(LabelRun { text: " ", color: fg }) }
+        runs.push(LabelRun { text: shown_marks, color: red })
+        runs.push(LabelRun { text: shown_title, color: fg })
+        if whole > room { runs.push(LabelRun { text: "…", color: fg }) }
+        runs.push(LabelRun { text: " ", color: fg })
+        let cols: u64 = 0
+        for r in runs { cols += text_width(r.text) }
+        let end = std.num.min(x + cols + 1, ncols)
+        shapes.push(.Fill(Rect { x: bar.x + x.to_f32() * cw, y: bar.y, w: (end - x).to_f32() * cw, h: bar.h }, bg))
+        let pen = x
+        for r in runs {
+            if !r.text.is_empty() { shapes.push(.Text { x: bar.x + pen.to_f32() * cw, y: bar.y, text: r.text.clone(), color: r.color }) }
+            pen += text_width(r.text)
+        }
+        let x0 = bar.x + pen.to_f32() * cw
+        if soft {
+            // kitty's choice of color for the thin separator.
+            let dim = bg == fg || (bg != bar_bg && contrast(inactive_bg, bar_bg) < contrast(inactive_bg, inactive_fg))
+            shapes.push(.Text { x: x0, y: bar.y, text: "╱", color: if dim { bar_bg } else { fg } })
+        } else if pen < ncols {
+            shapes.push(.Fill(Rect { x: x0, y: bar.y, w: cw, h: bar.h }, next_bg))
+            let low = Spot { x: x0, y: bar.y + bar.h }
+            let tip = Spot { x: x0 + cw, y: if a.cfg.tab_bar.slanted { bar.y } else { bar.y + bar.h / 2.0 } }
+            shapes.push(.Poly(Corners { a: Spot { x: x0, y: bar.y }, b: tip, c: low, d: low }, bg))
+        }
+        x = end
+        hits.push(TabHit { x0: bar.x + start.to_f32() * cw, x1: bar.x + x.to_f32() * cw, tab: a.tabs[i].id })
+    }
+    a.tab_hits = hits
+}
+
+/// As much of `text` as fits in `room` cells, and its width.
+priv fn fit(text: str, room: u64) -> (str, u64) {
+    let out = ""
+    let used: u64 = 0
+    for c in text.chars() {
+        let w = char_width(c).to_u64()
+        if used + w > room { break }
+        used += w
+        out.push_char(c)
+    }
+    (out, used)
+}

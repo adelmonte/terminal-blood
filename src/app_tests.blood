@@ -1,0 +1,66 @@
+namespace terminal
+
+test "uri lists become shell words" {
+    assert uri_list_words("# comment\r\nfile:///home/a/x.txt\r\nfile:///tmp/with%20space\r\nhttps://e.org/a?b\r\n") == "/home/a/x.txt '/tmp/with space' 'https://e.org/a?b'"
+    assert uri_list_words("file:///it's") == "'/it'\\''s'"
+}
+
+test "files are pasted before text" {
+    assert paste_mime(["TEXT", "text/uri-list"]) == .Some("text/uri-list")
+    assert paste_mime(["TEXT", "text/plain"]) == .Some("text/plain")
+    assert paste_mime(["image/png"]) is .None
+}
+
+test "drag and drop keys" {
+    let m = Meta.parse("t=o:x=-1:y=12:i=ab:junk")
+    assert m.int('x') == -1
+    assert m.int('y') == 12
+    assert m.int('Z') == 0
+}
+
+test "osc 7 directories" {
+    assert cwd_path("file://host/a%20b") == .Some("/a b")
+    assert cwd_path("/a") is .None
+}
+
+test "text widths" {
+    assert text_width("a漢é") == 4
+}
+
+priv fn parsed(args: Vec<str>) -> Invocation { parse_args(args) catch { Failure { .. } => Invocation { options: Options { command: ["failed"], config: Config.new(), passthrough: [] }, overrides: [] } } }
+
+test "command lines" {
+    let v = parsed(["--app-id=x", "-d", "/tmp", "-o", "window.padding=0", "-e", "nvim", "-R", "f"])
+    assert v.options.app_id == "x"
+    assert v.options.directory == .Some("/tmp")
+    assert v.overrides == ["window.padding=0"]
+    assert v.options.passthrough == ["-o", "window.padding=0"]
+    assert v.options.command == ["nvim", "-R", "f"]
+    assert parsed(["btop", "--title"]).options.command == ["btop", "--title"]
+    assert parsed(["--bogus"]).options.command == ["failed"]
+    assert parsed(["-T"]).options.command == ["failed"]
+}
+
+test "a program runs in a pty" {
+    provide { Sys, std.sys.Host, std.Unsafe } {
+        let out = std.bytes.Bytes.new()
+        let p = Pty.open(["sh", "-c", "echo $$TERM $$X; pwd; stty size"], .Some("/tmp"), [("X", "42")], 90, 30, 9, 18) catch {
+            Failure { message } => {
+                assert message == ""
+                return
+            }
+        }
+        let buf: Vec<u8> = Vec.filled(4096, 0)
+        let waits = Waits.new()
+        loop {
+            waits.clear()
+            let _ = waits.add(p.fd, POLLIN)
+            waits.wait(3000)
+            if waits.ready(0) == 0 { break }
+            if read_some(p.fd, 4096, mut buf, mut out) is .End { break }
+        }
+        let text = std.text.from_utf8_lossy(out.view_of())
+        assert text.contains(" 42\r\n/tmp\r\n30 90\r\n")
+        p.close()
+    }
+}

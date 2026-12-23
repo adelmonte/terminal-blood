@@ -1,13 +1,137 @@
 namespace terminal
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, Egl, Gl, Ft, Fc, std.Unsafe } {
-        let args = std.os.args()
-        if args.is_empty() { return 0 }
-        match args[0] {
-            "+replay" => replay.start(args),
-            "+frames" => frames.start(args[1]),
-            _ => 1,
+const USAGE: str = """
+Usage: terminal [OPTIONS] [-e] [COMMAND [ARGS...]]
+       terminal @ COMMAND [OPTIONS]   remote control, from inside the terminal
+
+Options:
+  --app-id ID, --class ID   Wayland app id (default: terminal)
+  -T, --title TITLE         window title; programs can't change it
+  -d, --directory DIR       start in DIR
+  -o, --override KEY=VALUE  set a config key for this window (font.size=12)
+  -c, --config FILE         use FILE instead of ~/.config/terminal/config.toml
+  --check-config            report config errors and exit
+  -e                        the rest of the line is the command
+  -h, --help                show this help
+  -V, --version             show the version
+"""
+
+struct Invocation {
+    options: Options
+    overrides: Vec<str>
+    file: str = ""
+    check: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+/// Reads the command line. Fails with what is wrong with it.
+pub fn parse_args(args: [str]) -> Invocation fails { Failure } {
+    let v = Invocation { options: Options { command: [], config: Config.new(), passthrough: [] }, overrides: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let flag = arg.clone()
+        let inline: Option<str> = .None
+        if arg.starts_with("--") && arg.contains("=") {
+            let eq = arg.find("=") catch { NotFound { .. } => 0 }
+            flag = arg[..eq].clone()
+            inline = .Some(arg[eq + 1..].clone())
         }
+        let takes = match flag {
+            "--app-id" | "--class" | "-T" | "--title" | "-d" | "--directory" | "--working-directory" | "-o" | "--override" | "-c"
+            | "--config" => true,
+            _ => false,
+        }
+        let value = ""
+        if takes {
+            if inline is .Some(x) {
+                value = x.clone()
+            } else if i < args.len() {
+                value = args[i].clone()
+                i += 1
+            } else {
+                fail Failure { message: "$flag needs a value" }
+            }
+        }
+        match flag {
+            "--app-id" | "--class" => { v.options.app_id = value },
+            "-T" | "--title" => { v.options.title = .Some(value) },
+            "-d" | "--directory" | "--working-directory" => { v.options.directory = .Some(value) },
+            "-o" | "--override" => {
+                v.options.passthrough.push("-o")
+                v.options.passthrough.push(value.clone())
+                v.overrides.push(value)
+            },
+            "-c" | "--config" => {
+                v.options.passthrough.push("-c")
+                v.options.passthrough.push(value.clone())
+                v.file = value
+            },
+            "--check-config" => { v.check = true },
+            "-h" | "--help" => {
+                v.help = true
+                return v
+            },
+            "-V" | "--version" => {
+                v.version = true
+                return v
+            },
+            _ => {
+                let bare = flag != "-e" && flag != "--"
+                if bare && arg.starts_with("-") { fail Failure { message: "unknown option $flag" } }
+                if bare { v.options.command.push(arg) }
+                while i < args.len() {
+                    v.options.command.push(args[i].clone())
+                    i += 1
+                }
+            },
+        }
+    }
+    v
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sys, Wl, Xkb, Egl, Gl, Ft, Fc, std.Unsafe } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            match args[0] {
+                "@" => return remote_client(args.slice(1, args.len())),
+                "+replay" => return replay.start(args),
+                "+frames" => return frames.start(args[1]),
+                _ => {},
+            }
+        }
+        let v = parse_args(args) catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("terminal: $message\n\n$USAGE")
+                return 2
+            }
+        }
+        if v.help {
+            print_out(USAGE)
+            return 0
+        }
+        if v.version {
+            print_out("terminal $VERSION\n")
+            return 0
+        }
+        let error = ""
+        v.options.config = load_config(v.file, v.overrides, mut error)
+        if v.check {
+            let errors: Vec<str> = if error.is_empty() { [] } else { [error] }
+            let _ = Bindings.new(v.options.config.keys, mut errors)
+            for e in errors { std.sys.Stdio.eprintln("terminal: $e") }
+            return if errors.is_empty() { 0 } else { 1 }
+        }
+        v.options.config_error = error
+        run(v.options) catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("terminal: $message")
+                return 1
+            }
+        }
+        0
     }
 }

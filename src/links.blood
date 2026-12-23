@@ -1,0 +1,109 @@
+/// Opening clicked links.
+namespace terminal
+
+/// A link on its way to being opened.
+pub struct LinkTarget {
+    pub uri: str
+    pub scheme: str
+    /// The path of a local file.
+    pub path: Option<str> = .None
+    /// The window it was clicked in, and that window's directory.
+    pub pane: u32
+    pub cwd: Option<str> = .None
+}
+
+priv fn percent_decoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// The path in an OSC 7 `file://host/path` URL.
+pub fn cwd_path(url: str) -> Option<str> {
+    if !url.starts_with("file://") { return .None }
+    let rest = url[7..].clone()
+    let slash = rest.find("/") catch { NotFound { .. } => return .None }
+    .Some(percent_decoded(rest[slash..].clone()))
+}
+
+/// The local path of a `file://` URI; `.None` for other machines' files.
+priv fn local_path(uri: str) -> Option<str> needs { std.sys.Fs } {
+    let rest = uri[7..].clone()
+    let slash = rest.find("/") catch { NotFound { .. } => rest.len() }
+    let host = rest[..slash].clone()
+    if !host.is_empty() && host != "localhost" {
+        let ours = std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if ours.trim() != host { return .None }
+    }
+    let path = if slash < rest.len() { rest[slash..].clone() } else { "/" }
+    // A fragment or query is not part of the path.
+    for i in 0..path.len() {
+        if path.byte(i) == '#' || path.byte(i) == '?' {
+            path = path[..i].clone()
+            break
+        }
+    }
+    .Some(percent_decoded(path))
+}
+
+pub fn App.open_link(mut a: App, uri: str) needs { Machine } {
+    let colon = uri.find(":") catch { NotFound { .. } => 0 }
+    let id = a.active_id()
+    let t = LinkTarget { uri: uri.clone(), scheme: std.text.ascii_lower_str(uri[..colon].clone()), pane: id }
+    if a.index(id) is .Some(i) { t.cwd = cwd_path(a.panes[i].s.t.cwd()) }
+    if !uri.starts_with("file://") {
+        a.open_target(t, "")
+        return
+    }
+    let .Some(path) = local_path(uri) else { return }
+    t.path = .Some(path.clone())
+    if is_dir(path) {
+        a.open_target(t, "inode/directory")
+        return
+    }
+    // Finding a file's type runs a program; its answer comes back through the event loop.
+    if spawn_reading(["file", "--brief", "--mime-type", "--dereference", "--", path]) is .Some(fd) {
+        a.readings.push(Reading { fd, data: std.bytes.Bytes.new(), purpose: .LinkType(t) })
+    } else {
+        a.open_target(t, "")
+    }
+}
+
+/// Opens a link whose file type is known (empty: not a file, or it could not be told).
+pub fn App.open_target(mut a: App, t: LinkTarget, mime: str) needs { Machine } {
+    let kind = if mime.is_empty() && t.path is .Some(_) { "application/octet-stream" } else { mime.clone() }
+    let path = t.path ?? ""
+    let file = base_name(path)
+    let found: Option<OpenAction> = .None
+    for o in a.cfg.open_actions { if found is .None && o.matches(t.scheme, kind) { found = .Some(o.clone()) } }
+    let .Some(o) = found else {
+        if a.cfg.open_command.is_empty() { return }
+        let argv = a.cfg.open_command.clone()
+        argv.push(if path.is_empty() { t.uri.clone() } else { path.clone() })
+        spawn_detached(argv, t.cwd)
+        return
+    }
+    let command: Vec<str> = []
+    for arg in o.command { command.push(arg.replace("$${URL}", t.uri).replace("$${FILE_PATH}", path).replace("$${FILE}", file)) }
+    let dir: Option<str> = .None
+    if !path.is_empty() {
+        let up = std.path.parent(path) catch { NotFound { .. } => "/" }
+        dir = .Some(if is_dir(path) { path.clone() } else { up })
+    }
+    if o.overlay {
+        if dir is .None { dir = t.cwd.clone() }
+        a.open_overlay(t.pane, command, dir)
+        return
+    }
+    if o.window {
+        let argv = a.window_argv()
+        if dir is .Some(d) {
+            argv.push("-d")
+            argv.push(d.clone())
+        }
+        argv.push("-e")
+        for c in command { argv.push(c.clone()) }
+        command = argv
+    }
+    spawn_detached(command, t.cwd)
+}
