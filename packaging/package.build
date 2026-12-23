@@ -1,0 +1,52 @@
+# Maintainer: adelmonte
+pkgname=terminal
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='GPU-accelerated Wayland terminal emulator speaking the kitty protocols'
+arch=('x86_64')
+url='https://github.com/adelmonte/terminal-blood'
+license=('GPL-3.0-or-later')
+depends=('wayland' 'libglvnd' 'fontconfig' 'freetype2' 'libxkbcommon' 'glibc')
+makedepends=('blood' 'ncurses')
+provides=('kitty-terminfo')
+conflicts=('kitty-terminfo')
+replaces=('kitty-terminfo')
+optdepends=('file: open-actions by file type')
+# The repository is private, so the source is a local tarball made with
+#   git archive --prefix=terminal-$pkgver/ -o packaging/terminal-$pkgver.tar.gz v$pkgver
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+options=('!lto')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export HOME="$srcdir/home"
+  blood pkg fetch
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export HOME="$srcdir/home"
+  blood build -o out/terminal
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export HOME="$srcdir/home"
+  blood test --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 out/terminal "$pkgdir/usr/bin/terminal"
+  install -Dm644 packaging/terminal.desktop "$pkgdir/usr/share/applications/terminal.desktop"
+  install -Dm644 packaging/icons/terminal.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/adelmonte-terminal.svg"
+  for size in 16 24 32 48 64 128 256; do
+    install -Dm644 "packaging/icons/terminal-$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/adelmonte-terminal.png"
+  done
+  install -d "$pkgdir/usr/share/terminfo"
+  tic -x -o "$pkgdir/usr/share/terminfo" packaging/xterm-kitty.terminfo
+  install -Dm644 config.example.toml "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

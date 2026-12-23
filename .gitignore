@@ -5,3 +5,8 @@
 /tests/compare/run-*
 /tests/compare/l-*
 /tests/compare/cmpf
+__pycache__/
+/tests/compare/fuzz[0-9]*
+/tests/compare/tui.py
+/out/
+/packaging/*.tar.*

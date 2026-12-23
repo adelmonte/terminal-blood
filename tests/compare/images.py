@@ -1,4 +1,5 @@
 import sys,zlib,base64; from fakeway import *
+if not os.path.exists("cmpf"): subprocess.run(["cc","-O2","cmpf.c","-o","cmpf"],check=True)
 EXE={'rust':os.path.expanduser('~/.local/bin/terminal-rust'),'blood':os.path.abspath('../tb')}
 user=open(os.path.expanduser('~/.config/terminal/config.toml')).read()
 def raw(w,h,f): return base64.b64encode(bytes(v for y in range(h) for x in range(w) for v in f(x,y))).decode()

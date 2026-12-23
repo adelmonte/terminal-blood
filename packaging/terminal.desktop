@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Comment=Wayland terminal emulator
+Exec=terminal
+Icon=adelmonte-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=true
