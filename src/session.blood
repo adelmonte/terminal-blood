@@ -1,0 +1,811 @@
+/// One terminal: the emulator, plus what programs ask of the window around it (clipboard,
+/// notifications, drag and drop, sized text), selections and links.
+namespace terminal
+const VERSION: str = "0.1.3"
+
+/// Longest string a program may send in one sequence.
+const STRING_MAX: u64 = 16 << 20
+
+/// What a program asked for.
+@derive(Eq, Show)
+pub enum Note {
+    Title(str),
+    Bell,
+    Clipboard(str),
+    /// OSC 72: metadata and payload.
+    Dnd(str, str),
+    Notify { title: str, body: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Grain { Char, Word, Line }
+
+/// A cell, by a line number that stays the same while text scrolls.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub line: u64
+    pub col: u64
+}
+
+pub fn Point.before(a: Point, b: Point) -> bool { a.line < b.line || (a.line == b.line && a.col < b.col) }
+
+@derive(Copy, Eq)
+pub struct Marked {
+    pub anchor: Point
+    pub head: Point
+    pub grain: Grain = .Char
+}
+
+struct Pending {
+    id: str
+    title: str = ""
+    body: str = ""
+}
+
+pub struct Session {
+    pub t: vt.Terminal
+    pub sized: Vec<SizedText>
+    sized_next: u64 = 0
+    pub marked: Option<Marked> = .None
+    /// Something to draw changed.
+    pub dirty: bool = true
+    pub notes: Vec<Note>
+    /// Bytes to send to the program.
+    pub replies: std.bytes.Bytes
+    pub shape: Shape
+    default_shape: Shape
+    palette: vt.Palette
+    pub palette_serial: u64 = 0
+    /// Start of a sequence cut off by the end of a read.
+    held: std.bytes.Bytes
+    /// The string being received, and whether its last byte was ESC.
+    osc: Option<u32> = .None
+    string: std.bytes.Bytes
+    escaped: bool = false
+    notification: Option<Pending> = .None
+}
+
+pub fn Session.new(rows: u64, cols: u64, cfg: Config) -> Session {
+    let size = vt.Config { size: vt.GridSize.new(rows, cols), scrollback: .Lines(cfg.scrollback_lines) }
+    let palette = cfg.vt_palette()
+    let s = Session {
+        t: vt.Terminal.with_config(size)
+        sized: []
+        notes: []
+        replies: std.bytes.Bytes.new()
+        shape: cfg.cursor.shape
+        default_shape: cfg.cursor.shape
+        palette: palette.clone()
+        held: std.bytes.Bytes.new()
+        string: std.bytes.Bytes.new()
+    }
+    s.t.set_palette(move palette)
+    s.t.set_color_scheme(scheme_of(s.palette.base_bg))
+    s.t.modes.cursor_blink = true
+    s
+}
+
+priv fn scheme_of(bg: vt.Rgb) -> vt.ColorScheme {
+    let luma = 299 * bg.r.to_u32() + 587 * bg.g.to_u32() + 114 * bg.b.to_u32()
+    if luma < 128_000 { .Dark } else { .Light }
+}
+
+// Receiving
+
+/// What starts at an ESC.
+enum Found {
+    Plain,
+    /// Too short to tell.
+    Cut,
+    /// A string for us, and the length of its introducer.
+    String(u32, u64),
+    /// The cursor's style, and the sequence's length.
+    Style(u8, u64),
+    /// A reset of the terminal's modes.
+    Reset(u64),
+}
+
+priv fn starts(rest: [u8], what: str) -> bool {
+    let n = std.num.min(rest.len(), what.len())
+    for i in 0..n { if rest[i] != what.byte(i) { return false } }
+    true
+}
+
+priv fn found_at(rest: [u8]) -> Found {
+    if rest.len() < 2 { return .Cut }
+    match rest[1] {
+        ']' => {
+            let number: u32 = 0
+            let i: u64 = 2
+            while i < rest.len() && i < 6 {
+                let b = rest[i]
+                if b >= '0' && b <= '9' {
+                    number = number * 10 + (b - '0').to_u32()
+                    i += 1
+                    continue
+                }
+                let ours = b == ';' && (number == 9 || number == 52 || number == 66 || number == 72 || number == 99 || number == 777)
+                return if ours { .String(number, i + 1) } else { .Plain }
+            }
+            if i == rest.len() && i < 6 { .Cut } else { .Plain }
+        },
+        '[' => {
+            if rest.len() == 2 { return .Cut }
+            let b = rest[2]
+            let digit = b >= '0' && b <= '6'
+            if !digit && b != ' ' && b != '!' { return .Plain }
+            if digit {
+                if rest.len() == 3 { return .Cut }
+                if rest[3] != ' ' { return .Plain }
+                return if rest.len() == 4 { .Cut } else if rest[4] == 'q' { .Style(b - '0', 5) } else { .Plain }
+            }
+            if rest.len() == 3 { return .Cut }
+            if b == ' ' && rest[3] == 'q' { return .Style(0, 4) }
+            if b == '!' && rest[3] == 'p' { .Reset(4) } else { .Plain }
+        },
+        'c' => .Reset(2),
+        _ => .Plain,
+    }
+}
+
+/// Takes program output.
+pub fn Session.feed(mut s: Session, data: [u8]) needs { std.sys.Fs } {
+    let watched = s.watch()
+    if s.held.is_empty() {
+        s.scan(data)
+    } else {
+        let all = std.mem.replace(mut s.held, std.bytes.Bytes.new())
+        all.push_bytes(data)
+        s.scan(all.view_of())
+    }
+    if watched is .Some(w) { if s.watched_hash(w) != w.hash { s.marked = .None } }
+    s.take_events()
+    s.dirty = true
+}
+
+priv fn Session.scan(mut s: Session, data: [u8]) needs { std.sys.Fs } {
+    let n = data.len()
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < n {
+        if s.osc is .Some(number) {
+            at = s.string_bytes(data, at, number)
+            from = at
+            continue
+        }
+        let esc = std.bytes.find_byte(data, at, n, 0x1b)
+        if esc == n { break }
+        match found_at(data[esc..]) {
+            .Plain => { at = esc + 2 },
+            .Cut => {
+                s.pass(data[from..esc])
+                s.held.push_bytes(data[esc..])
+                return
+            },
+            .String(number, len) => {
+                s.pass(data[from..esc])
+                s.osc = .Some(number)
+                s.string.clear()
+                s.escaped = false
+                at = esc + len
+                from = at
+            },
+            .Style(style, len) => {
+                at = esc + len
+                s.pass(data[from..at])
+                from = at
+                s.shape = match style {
+                    0 => s.default_shape,
+                    3 | 4 => .Underline,
+                    5 | 6 => .Beam,
+                    _ => .Block,
+                }
+                s.t.modes.cursor_blink = style % 2 == 1 || style == 0
+            },
+            .Reset(len) => {
+                at = esc + len
+                s.pass(data[from..at])
+                from = at
+                s.shape = s.default_shape
+                s.t.modes.cursor_blink = true
+            },
+        }
+    }
+    if s.osc is .None && from < n { s.pass(data[from..]) }
+}
+
+/// Collects a string; returns where the data after it starts.
+priv fn Session.string_bytes(mut s: Session, data: [u8], from: u64, number: u32) -> u64 needs { std.sys.Fs } {
+    let n = data.len()
+    let at = from
+    if s.escaped {
+        s.escaped = false
+        s.osc = .None
+        if data[at] != '\\' {
+            // A stray ESC ends the string and starts something else.
+            s.held.clear()
+            let rest = std.bytes.Bytes.new()
+            rest.push_byte(0x1b)
+            rest.push_bytes(data[at..])
+            s.scan(rest.view_of())
+            return n
+        }
+        s.string_done(number)
+        return at + 1
+    }
+    let end = std.bytes.find_byte3(data, at, n, 0x07, 0x1b, 0x18)
+    if s.string.len() + (end - at) <= STRING_MAX { s.string.push_bytes(data[at..end]) }
+    if end == n { return n }
+    match data[end] {
+        0x07 => {
+            s.osc = .None
+            s.string_done(number)
+        },
+        0x1b => { s.escaped = true },
+        _ => { s.osc = .None },
+    }
+    end + 1
+}
+
+/// Feeds the emulator, reading the files that image transfers name.
+priv fn Session.pass(mut s: Session, data: [u8]) needs { std.sys.Fs } {
+    let at: u64 = 0
+    while at < data.len() {
+        let step = s.t.feed_until_kitty_transfer(data[at..])
+        at += step.consumed
+        if step.request is .Some(r) { s.t.complete_kitty_transfer(read_transfer(r)) } else if step.consumed == 0 { return }
+    }
+}
+
+priv fn Session.take_events(mut s: Session) {
+    let events: Vec<vt.Event> = []
+    s.t.drain_events(mut events)
+    for e in events {
+        match e {
+            .Bell => s.notes.push(.Bell),
+            .Title(text) => s.notes.push(.Title(text.clone())),
+            .Reply(b) => {
+                let bytes = b.view_of()
+                if starts(bytes, "\x1bP>|") && bytes.len() > 4 {
+                    s.replies.push_str("\x1bP>|terminal($VERSION)\x1b\\")
+                } else {
+                    s.replies.push_bytes(bytes)
+                }
+            },
+            .PaletteChanged { target, color } => {
+                s.palette_serial += 1
+                if color is .None && target is .Palette(i) && i >= 16 {
+                    let i = i.to_u64()
+                    if i < s.palette.overrides.len() && s.palette.overrides[i] is .Some(c) { s.t.palette.set(target, c) }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Splits at the first `;`.
+priv fn cut(s: str) -> (str, str) {
+    let i = s.find(";") catch { NotFound { .. } => return (s.clone(), "") }
+    (s[..i].clone(), s[i + 1..].clone())
+}
+
+priv fn decode64(s: str) -> Option<Vec<u8>> {
+    let out = std.enc.base64_decode_vec_with(std.bytes.of_str(s), .Standard, .Lenient) catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
+priv fn Session.string_done(mut s: Session, number: u32) needs { std.sys.Fs } {
+    // What came before it goes first.
+    s.take_events()
+    let body = std.text.from_utf8_lossy(s.string.view_of())
+    s.string.clear()
+    match number {
+        // iTerm2's OSC 9, but not ConEmu's 9;N progress reports.
+        9 => {
+            let first = cut(body).0
+            let digit = first.len() == 1 && first.byte(0) >= '0' && first.byte(0) <= '9'
+            if !body.is_empty() && !digit { s.notes.push(.Notify { title: body, body: "" }) }
+        },
+        52 => {
+            let data = cut(body).1
+            if data == "?" { return }
+            let .Some(bytes) = decode64(cut(data).0) else { return }
+            let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return }
+            s.notes.push(.Clipboard(text))
+        },
+        66 => {
+            let (meta, text) = cut(body)
+            s.sized_text(meta, text)
+        },
+        72 => {
+            let (meta, payload) = cut(body)
+            s.notes.push(.Dnd(meta, payload))
+        },
+        99 => s.notification_part(body),
+        777 => {
+            let (kind, rest) = cut(body)
+            if kind != "notify" { return }
+            let (title, text) = cut(rest)
+            s.notes.push(.Notify { title, body: text })
+        },
+        _ => {},
+    }
+}
+
+/// kitty's OSC 99: the title and body possibly in several chunks (d=0 until the last), base64
+/// with e=1.
+priv fn Session.notification_part(mut s: Session, body: str) {
+    let (meta, payload) = cut(body)
+    let id = ""
+    let done = true
+    let part = "title"
+    let b64 = false
+    for kv in meta.split(":") {
+        let eq = kv.find("=") catch { NotFound { .. } => continue }
+        let v = kv[eq + 1..].clone()
+        match kv[..eq].clone() {
+            "i" => { id = v },
+            "d" => { done = v != "0" },
+            "p" => { part = v },
+            "e" => { b64 = v == "1" },
+            _ => {},
+        }
+    }
+    let text = if b64 { std.text.from_utf8_lossy(decode64(payload) ?? []) } else { payload }
+    let p = std.mem.replace(mut s.notification, .None) ?? Pending { id: id.clone() }
+    if p.id != id { p = Pending { id } }
+    match part {
+        "title" => p.title.push(text),
+        "body" => p.body.push(text),
+        _ => return,
+    }
+    if !done {
+        s.notification = .Some(p)
+    } else if !p.title.is_empty() {
+        s.notes.push(.Notify { title: p.title, body: p.body })
+    } else if !p.body.is_empty() {
+        s.notes.push(.Notify { title: p.body, body: "" })
+    }
+}
+
+// Sized text
+
+/// OSC 66: text drawn larger, or in a block of a given width.
+priv fn Session.sized_text(mut s: Session, meta: str, text: str) needs { std.sys.Fs } {
+    let m = SizedText { text: "", cols: 0 }
+    for kv in meta.split(":") {
+        if kv.len() < 3 || kv.byte(1) != '=' { continue }
+        let v = std.num.parse_u64(kv[2..].clone()) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if v > 255 { continue }
+        let v = v.to_u32()
+        match kv.byte(0) {
+            's' => { m.scale = std.num.clamp(v, 1, 7) },
+            'w' => { m.cols = std.num.min(v, 7) },
+            'n' => { m.num = std.num.min(v, 15) },
+            'd' => { m.den = std.num.min(v, 15) },
+            'v' => { m.valign = std.num.min(v, 2) },
+            'h' => { m.halign = std.num.min(v, 2) },
+            _ => {},
+        }
+    }
+    // Characters with the marks that follow them.
+    let clusters: Vec<(str, u32)> = []
+    let whole = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { continue }
+        count += 1
+        if count > 4096 { break }
+        whole.push_char(c)
+        let w = char_width(c)
+        if w == 0 {
+            if clusters.len() > 0 { clusters[clusters.len() - 1].0.push_char(c) }
+        } else {
+            let one = ""
+            one.push_char(c)
+            clusters.push((one, w))
+        }
+    }
+    if whole.is_empty() { return }
+    if m.cols > 0 {
+        m.cols *= m.scale
+        m.text = whole
+        s.place(m)
+    } else if m.scale == 1 && m.font_scale() == 1.0 {
+        s.pass(std.bytes.of_str(whole))
+    } else {
+        for (text, w) in clusters {
+            let one = m.clone()
+            one.text = text.clone()
+            one.cols = w * m.scale
+            s.place(one)
+        }
+    }
+}
+
+/// A code point as a character.
+pub fn char_of(c: u32) -> std.text.Char { std.text.Char.check(c) ?? std.text.Char(0xfffd) }
+
+priv fn char_width(c: u32) -> u32 { std.text.char_width(char_of(c)).to_u32() }
+
+/// Writes a block at the cursor, as characters of our own.
+priv fn Session.place(mut s: Session, move m: SizedText) needs { std.sys.Fs } {
+    let (cols, rows) = (m.cols.to_u64(), m.scale.to_u64())
+    if cols > s.t.cols() || rows > s.t.rows() { return }
+    let out = std.bytes.Bytes.new()
+    let cur = s.t.cursor()
+    let col = cur.col
+    if cur.pending_wrap || col + cols > s.t.cols() {
+        if !s.t.modes().autowrap { return }
+        out.push_str("\r\n")
+        col = 0
+    }
+    // Rows below the first one, then the first, which leaves the cursor after the block.
+    let first = s.sized_next % SIZED_MAX
+    s.sized_next += 1
+    if first < s.sized.len() { s.sized[first] = move m } else { s.sized.push(move m) }
+    for _ in 1..rows { out.push_str("\x1bD") }
+    let line = ""
+    for _ in 0..cols { line.push_char(char_of(SIZED_FILLER)) }
+    for _ in 1..rows {
+        out.push_str("\x1b[${col + 1}G")
+        out.push_str(line)
+        out.push_str("\x1b[${col + 1}G\x1bM")
+    }
+    out.push_str("\x1b[${col + 1}G")
+    let top = ""
+    top.push_char(char_of(sized_char(first)))
+    for _ in 1..cols { top.push_char(char_of(SIZED_FILLER)) }
+    out.push_str(top)
+    s.pass(out.view_of())
+}
+
+/// Text from the emulator with our own characters turned back into what they stand for.
+priv fn Session.plain(s: Session, text: str) -> str {
+    let any = false
+    for c in text.chars() { if is_sized(c) { any = true; break } }
+    if !any { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        if !is_sized(c) {
+            out.push_char(c)
+        } else if sized_index(c) is .Some(i) && i < s.sized.len() {
+            out.push(s.sized[i].text)
+        }
+    }
+    // Rows that held only the lower part of blocks end in spaces now.
+    let lines: Vec<str> = []
+    for l in out.split("\n") { lines.push(std.text.trim_end(l)) }
+    std.text.join(lines, "\n")
+}
+
+// Lines and cells
+
+priv fn Session.evicted(s: Session) -> u64 { if s.t.is_alt_screen() { s.t.alt.evicted_rows } else { s.t.primary.evicted_rows } }
+
+priv fn Session.row_there(s: Session, line: u64) -> bool {
+    let first = s.evicted()
+    line >= first && line - first < s.t.total_rows()
+}
+
+/// The cell on a stable line; empty where there is none.
+priv fn Session.cell_at(s: Session, p: Point) -> vt.Cell {
+    if !s.row_there(p.line) || p.col >= s.t.cols() { return vt.Cell.empty() }
+    let row = p.line - s.evicted()
+    if s.t.is_alt_screen() { screen_cell(s.t.alt, row, p.col) } else { screen_cell(s.t.primary, row, p.col) }
+}
+
+priv fn screen_cell(s: vt.Screen, row: u64, col: u64) -> vt.Cell {
+    let loc = s.pages.locate(row)
+    vt.Cell.from_raw(s.pages.pages[loc.page_id.to_u64()].cells[loc.cell_off + col])
+}
+
+/// The first character in a cell.
+priv fn Session.char_at(s: Session, p: Point) -> u32 {
+    let c = s.cell_at(p)
+    if c.tag() is .Grapheme {
+        if !s.row_there(p.line) { return ' ' }
+        let row = p.line - s.evicted()
+        let first = if s.t.is_alt_screen() { grapheme_first(s.t.alt, row, c) } else { grapheme_first(s.t.primary, row, c) }
+        return first
+    }
+    let ch = c.codepoint()
+    if ch == 0 { return ' ' }
+    if sized_index_of(ch) is .Some(i) && i < s.sized.len() {
+        for x in s.sized[i].text.chars() { return x }
+    }
+    ch
+}
+
+priv fn sized_index_of(c: u32) -> Option<u64> { if is_sized(c) { sized_index(c) } else { .None } }
+
+priv fn grapheme_first(s: vt.Screen, row: u64, c: vt.Cell) -> u32 {
+    let loc = s.pages.locate(row)
+    let g = s.pages.pages[loc.page_id.to_u64()].graphemes.get(c.grapheme_index())
+    if g.is_empty() { ' ' } else { g[0] }
+}
+
+priv fn Session.wrapped(s: Session, line: u64) -> bool {
+    if !s.row_there(line) { return false }
+    let row = line - s.evicted()
+    let meta = if s.t.is_alt_screen() { s.t.alt.row_meta(row) } else { s.t.primary.row_meta(row) }
+    meta.is_wrapped()
+}
+
+/// The stable line shown on row `y`.
+pub fn Session.shown_line(s: Session, y: u64) -> u64 {
+    let row = if s.t.is_alt_screen() { s.t.alt.viewport_abs_row(y) } else { s.t.primary.viewport_abs_row(y) }
+    s.evicted() + row
+}
+
+priv fn Session.abs(s: Session, p: Point) -> vt.AbsPoint {
+    let first = s.evicted()
+    if p.line < first { vt.AbsPoint.new(0, 0) } else { vt.AbsPoint.new(p.line - first, p.col) }
+}
+
+pub fn Session.resize(mut s: Session, rows: u64, cols: u64, cell_w: u32, cell_h: u32) {
+    let same = s.t.rows() == rows && s.t.cols() == cols
+    let px = vt.PixelSize.new(cols.to_u32() * cell_w, rows.to_u32() * cell_h)
+    if same && s.t.pixel_size() == .Some(px) { return }
+    s.t.resize_with_pixels(vt.GridSize.new(rows, cols), .Some(px))
+    if !same {
+        s.marked = .None
+        s.t.scroll(.Bottom)
+    }
+    s.dirty = true
+    s.take_events()
+}
+
+pub fn Session.scroll(mut s: Session, lines: i64) {
+    let before = s.t.viewport_offset()
+    s.t.scroll(.Delta(lines))
+    if s.t.viewport_offset() != before { s.dirty = true }
+}
+
+pub fn Session.scroll_top(mut s: Session) {
+    s.t.scroll(.Top)
+    s.dirty = true
+}
+
+pub fn Session.scroll_bottom(mut s: Session) {
+    if s.t.viewport_offset() == 0 { return }
+    s.t.scroll(.Bottom)
+    s.dirty = true
+}
+
+// Selection
+
+pub fn Session.mark(mut s: Session, m: Option<Marked>) {
+    s.marked = m
+    s.dirty = true
+}
+
+/// The selection's first and last cells.
+priv fn Session.bounds(s: Session, m: Marked) -> (Point, Point) {
+    let (a, b) = if m.head.before(m.anchor) { (m.head, m.anchor) } else { (m.anchor, m.head) }
+    match m.grain {
+        .Char => {},
+        .Line => {
+            while a.line > 0 && s.wrapped(a.line - 1) { a.line -= 1 }
+            while s.wrapped(b.line) { b.line += 1 }
+            a.col = 0
+            b.col = s.t.cols() - 1
+        },
+        .Word => {
+            a = s.word_edge(a, false)
+            b = s.word_edge(b, true)
+        },
+    }
+    (a, b)
+}
+
+priv fn is_word(c: u32) -> bool {
+    if c < 128 {
+        return std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' || c == '.' || c == '/' || c == '~' || c == ':'
+            || c == '@' || c == '%' || c == '+' || c == '#' || c == '?' || c == '&' || c == '='
+    }
+    std.text.is_alphanumeric(char_of(c))
+}
+
+priv fn Session.word_edge(s: Session, from: Point, forward: bool) -> Point {
+    let p = from
+    if !is_word(s.char_at(p)) { return p }
+    let last = s.t.cols() - 1
+    loop {
+        let next = p
+        if forward {
+            if p.col < last {
+                next.col += 1
+            } else if s.wrapped(p.line) {
+                next = Point { line: p.line + 1, col: 0 }
+            } else {
+                return p
+            }
+        } else if p.col > 0 {
+            next.col -= 1
+        } else if p.line > 0 && s.wrapped(p.line - 1) {
+            next = Point { line: p.line - 1, col: last }
+        } else {
+            return p
+        }
+        // The second half of a wide character belongs to it.
+        let half = s.cell_at(next).width() is .WideTail
+        if !half && !is_word(s.char_at(next)) { return p }
+        p = next
+    }
+}
+
+/// The selection in the emulator's rows, for drawing.
+pub fn Session.shown_selection(s: Session) -> Option<(vt.AbsPoint, vt.AbsPoint)> {
+    let .Some(m) = s.marked else { return .None }
+    let (a, b) = s.bounds(m)
+    if b.line < s.evicted() { return .None }
+    .Some((s.abs(a), s.abs(b)))
+}
+
+pub fn Session.is_selected(s: Session, p: Point) -> bool {
+    let .Some(m) = s.marked else { return false }
+    let (a, b) = s.bounds(m)
+    !p.before(a) && !b.before(p)
+}
+
+priv fn Session.between(s: Session, a: vt.AbsPoint, b: vt.AbsPoint) -> str {
+    let sel = vt.Selection { anchor: a, focus: b, kind: .Char }
+    let text = if s.t.is_alt_screen() { vt.selection_extract_text(s.t.alt, sel) } else { vt.selection_extract_text(s.t.primary, sel) }
+    s.plain(text)
+}
+
+pub fn Session.selected_text(s: Session) -> str {
+    let .Some(m) = s.marked else { return "" }
+    let (a, b) = s.bounds(m)
+    s.between(s.abs(a), s.abs(b))
+}
+
+/// The screen's text (`all`: with the scrollback), wrapped lines joined, as kitty's `get-text`
+/// gives it.
+pub fn Session.text(s: Session, all: bool) -> str {
+    let total = s.t.total_rows()
+    let first = if all { 0 } else { total - s.t.rows() }
+    let text = s.between(vt.AbsPoint.new(first, 0), vt.AbsPoint.new(total - 1, s.t.cols() - 1))
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    let out = text[..end].clone()
+    out.push("\n")
+    out
+}
+
+/// The selected cells that output could change, and what is in them.
+struct Watched {
+    alt: bool
+    a: Point
+    b: Point
+    /// The first line that was on the screen.
+    live: u64
+    hash: u64
+}
+
+priv fn Session.watch(s: Session) -> Option<Watched> {
+    let .Some(m) = s.marked else { return .None }
+    let (a, b) = s.bounds(m)
+    let live = s.evicted() + s.t.total_rows() - s.t.rows()
+    let w = Watched { alt: s.t.is_alt_screen(), a, b, live, hash: 0 }
+    w.hash = s.watched_hash(w)
+    .Some(w)
+}
+
+@overflow(wrap)
+priv fn Session.watched_hash(s: Session, w: Watched) -> u64 {
+    if s.t.is_alt_screen() != w.alt || !s.row_there(w.a.line) { return 1 }
+    let h: u64 = 14695981039346656037
+    let last = s.t.cols() - 1
+    let line = std.num.max(w.a.line, w.live)
+    while line <= w.b.line {
+        let from = if line == w.a.line { w.a.col } else { 0 }
+        let to = if line == w.b.line { w.b.col } else { last }
+        for col in from..=to {
+            let p = Point { line, col }
+            h = (h ^ s.char_at(p).to_u64()) * 1099511628211
+        }
+        if s.wrapped(line) { h = h * 31 + 7 }
+        line += 1
+    }
+    h
+}
+
+// Links
+
+pub struct Link {
+    pub uri: str
+    pub hover: Hover
+}
+
+priv fn url_char(c: u32) -> bool {
+    if c == 0 || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`' || c == '{' || c == '}' || c == '|' || c == '\\' || c == '^' {
+        return false
+    }
+    !std.text.is_whitespace(char_of(c))
+}
+
+/// The link under a cell of the viewport: an OSC 8 hyperlink, or a URL in the text.
+pub fn Session.link_at(s: Session, col: u64, row: u64) -> Option<Link> {
+    if s.t.hyperlink_at(row, col) is .Some(h) {
+        return .Some(Link { uri: h.uri.clone(), hover: .Link(h.id, h.uri) })
+    }
+    let p = Point { line: s.shown_line(row), col }
+    let c = s.char_at(p)
+    if c == ' ' || !url_char(c) { return .None }
+    // The logical line around it, cell by cell.
+    let first = p.line
+    while first > 0 && p.line - first < 64 && s.wrapped(first - 1) { first -= 1 }
+    let chars: Vec<(u32, Point)> = []
+    let line = first
+    let at: Option<u64> = .None
+    loop {
+        for x in 0..s.t.cols() {
+            let q = Point { line, col: x }
+            let w = s.cell_at(q).width()
+            if w is .WideTail || w is .WideHead { continue }
+            if at is .None && !q.before(p) { at = .Some(chars.len()) }
+            chars.push((s.char_at(q), q))
+        }
+        if !s.wrapped(line) || line - first > 64 { break }
+        line += 1
+    }
+    let .Some(at) = at else { return .None }
+    let from = at
+    while from > 0 && url_char(chars[from - 1].0) { from -= 1 }
+    let end = at + 1
+    while end < chars.len() && url_char(chars[end].0) { end += 1 }
+    let token: Vec<u32> = []
+    for i in from..end { token.push(chars[i].0) }
+    let .Some((start, stop)) = find_url(token) else { return .None }
+    if at < from + start || at >= from + stop { return .None }
+    let uri = ""
+    for i in start..stop { uri.push_char(char_of(token[i])) }
+    .Some(Link { uri, hover: .Range(s.abs(chars[from + start].1), s.abs(chars[from + stop - 1].1)) })
+}
+
+const URL_PREFIXES: [str; 14] = [
+    "https://", "http://", "file://", "ftp://", "ftps://", "sftp://", "ssh://", "git://", "gemini://", "gopher://",
+    "irc://", "ircs://", "mailto:", "news:",
+]
+
+/// Finds a URL in a run of non-blank text: where it starts and ends.
+pub fn find_url(token: [u32]) -> Option<(u64, u64)> {
+    let start: u64 = 0
+    let head: u64 = 0
+    while start < token.len() {
+        for p in URL_PREFIXES {
+            if p.len() > head && start + p.len() <= token.len() {
+                let same = true
+                for i in 0..p.len() { if token[start + i] != p.byte(i).to_u32() { same = false; break } }
+                if same { head = p.len() }
+            }
+        }
+        if head > 0 { break }
+        start += 1
+    }
+    if head == 0 { return .None }
+    // Trailing punctuation is usually the sentence's, not the URL's.
+    let end = token.len()
+    while end > start {
+        let c = token[end - 1]
+        let drop = match c {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
+            ')' => unbalanced(token[start..end], '(', ')'),
+            ']' => unbalanced(token[start..end], '[', ']'),
+            '}' => unbalanced(token[start..end], '{', '}'),
+            _ => false,
+        }
+        if !drop { break }
+        end -= 1
+    }
+    if end > start + head { .Some((start, end)) } else { .None }
+}
+
+priv fn unbalanced(s: [u32], open: u32, close: u32) -> bool {
+    let n: i64 = 0
+    for c in s { if c == open { n += 1 } else if c == close { n -= 1 } }
+    n < 0
+}

@@ -1,0 +1,139 @@
+namespace terminal
+
+priv fn session(cols: u64, rows: u64) -> Session { Session.new(rows, cols, Config.new()) }
+
+priv fn say(mut s: Session, text: str) {
+    provide { std.sys.MemFs } { s.feed(std.bytes.of_str(text)) }
+}
+
+priv fn replies(s: Session) -> str { std.text.from_utf8_lossy(s.replies.view_of()) }
+
+priv fn uri_at(s: Session, col: u64, row: u64) -> str {
+    let .Some(l) = s.link_at(col, row) else { return "" }
+    l.uri
+}
+
+priv fn at(line: u64, col: u64) -> Point { Point { line, col } }
+
+test "text of the screen" {
+    let s = session(5, 3)
+    say(mut s, "hello world\r\nab")
+    assert s.text(false) == " world\nab\n"
+    assert s.text(true) == "hello world\nab\n"
+}
+
+test "titles, clipboard and notifications" {
+    let s = session(20, 3)
+    say(mut s, "\x1b]2;a;b\x07\x1b]52;c;aGk=\x1b\\")
+    assert s.notes == [.Title("a;b"), .Clipboard("hi")]
+    s.notes.clear()
+    say(mut s, "\x1b]9;done\x07\x1b]9;4;1;50\x07\x1b]777;notify;T;body;x\x07")
+    assert s.notes == [.Notify { title: "done", body: "" }, .Notify { title: "T", body: "body;x" }]
+    s.notes.clear()
+    say(mut s, "\x1b]99;i=1:d=0;Hello\x1b\\\x1b]99;i=1:p=body:e=1;d29ybGQ=\x1b\\")
+    assert s.notes == [.Notify { title: "Hello", body: "world" }]
+    assert s.text(false) == "\n"
+}
+
+test "sequences split anywhere" {
+    let whole = std.bytes.of_str("a\x1b]52;c;aGk=\x1b\\b\x1b[31mc\x1b[5 qd\x1b]2;t\x07e\x1b[1 q\x1b[0 q")
+    for i in 0..whole.len() {
+        let s = session(20, 3)
+        provide { std.sys.MemFs } {
+            s.feed(whole[..i])
+            s.feed(whole[i..])
+        }
+        assert s.text(false) == "abcde\n"
+        assert s.notes == [.Clipboard("hi"), .Title("t")]
+        assert s.shape == .Block
+    }
+}
+
+test "cursor styles" {
+    let cfg = Config.new()
+    cfg.cursor.shape = .Beam
+    let s = Session.new(3, 10, cfg)
+    assert s.shape == .Beam && s.t.modes().cursor_blink
+    say(mut s, "\x1b[2 q")
+    assert s.shape == .Block && !s.t.modes().cursor_blink
+    say(mut s, "\x1b[3 q")
+    assert s.shape == .Underline && s.t.modes().cursor_blink
+    say(mut s, "\x1b[0 q")
+    assert s.shape == .Beam && s.t.modes().cursor_blink
+    say(mut s, "\x1b[4 q\x1bc")
+    assert s.shape == .Beam && s.t.modes().cursor_blink
+}
+
+test "answers to queries" {
+    let s = session(10, 5)
+    say(mut s, "\x1b[3;4H\x1b[6n\x1b[>q")
+    assert replies(s) == "\x1b[3;4R\x1bP>|terminal($VERSION)\x1b\\"
+    s.replies.clear()
+    say(mut s, "\x1b]11;?\x1b\\")
+    assert replies(s) == "\x1b]11;rgb:0000/0000/0000\x1b\\"
+}
+
+test "selections" {
+    let s = session(5, 4)
+    say(mut s, "hello world\r\nxy")
+    s.mark(.Some(Marked { anchor: at(0, 3), head: at(1, 2) }))
+    assert s.selected_text() == "lo wo"
+    s.mark(.Some(Marked { anchor: at(1, 2), head: at(1, 2), grain: .Word }))
+    assert s.selected_text() == "world"
+    s.mark(.Some(Marked { anchor: at(1, 0), head: at(1, 0), grain: .Line }))
+    assert s.selected_text() == "hello world"
+    assert s.is_selected(at(0, 0)) && s.is_selected(at(2, 4)) && !s.is_selected(at(3, 0))
+}
+
+test "a selection goes when its text changes" {
+    let s = session(10, 3)
+    say(mut s, "hello\r\n")
+    s.mark(.Some(Marked { anchor: at(0, 0), head: at(0, 4) }))
+    say(mut s, "more\r\n\r\n\r\n")
+    assert s.marked is .Some(_)
+    assert s.selected_text() == "hello"
+    s.mark(.Some(Marked { anchor: at(1, 0), head: at(1, 3) }))
+    assert s.selected_text() == "more"
+    say(mut s, "\x1b[Hxxxx")
+    assert s.marked is .None || s.selected_text() == "more"
+    let t = session(10, 3)
+    say(mut t, "hello")
+    t.mark(.Some(Marked { anchor: at(0, 0), head: at(0, 4) }))
+    say(mut t, "\x1b[Hj")
+    assert t.marked is .None
+}
+
+test "links" {
+    let s = session(20, 4)
+    say(mut s, "see (https://a.example/x_(y)). ok\r\n\x1b]8;;http://b/\x1b\\link\x1b]8;;\x1b\\")
+    assert uri_at(s, 6, 0) == "https://a.example/x_(y)"
+    assert uri_at(s, 2, 1) == "https://a.example/x_(y)"
+    assert s.link_at(1, 0) is .None
+    assert uri_at(s, 1, 2) == "http://b/"
+    assert s.link_at(8, 2) is .None
+}
+
+test "sized text" {
+    let s = session(20, 5)
+    say(mut s, "a\x1b]66;s=2;Hi\x1b\\b")
+    // Two blocks, two cells wide each, then the cursor after them on the first row.
+    assert s.t.cursor().row == 0 && s.t.cursor().col == 6
+    assert s.sized.len() == 2 && s.sized[0].text == "H" && s.sized[1].cols == 2
+    assert s.text(false) == "aHib\n"
+    let u = session(20, 2)
+    say(mut u, "one\r\ntwo\x1b]66;w=3:s=2;x\x1b\\")
+    assert u.t.cursor().row == 0
+    assert u.text(true) == "one\ntwox\n"
+    say(mut u, "\x1b]66;w=0:s=1;plain\x1b\\")
+    assert u.text(true) == "one\ntwoxplain\n"
+}
+
+test "wrapped link and scrolled lines keep their numbers" {
+    let s = session(10, 2)
+    for i in 0..6 { say(mut s, "line$i\r\n") }
+    assert s.shown_line(0) == 5
+    s.scroll(3)
+    assert s.shown_line(0) == 2
+    s.mark(.Some(Marked { anchor: at(2, 0), head: at(2, 0), grain: .Word }))
+    assert s.selected_text() == "line2"
+}

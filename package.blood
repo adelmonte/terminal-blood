@@ -2,7 +2,7 @@ Package {
     name: "terminal"
     entry: "terminal.main"
     src: "src"
-    deps: [Dep { name: "vt", source: .Blood, caps: [.Env] }, Dep { name: "toml", source: .Blood }, Dep { name: "ui.tokens", source: .Blood }]
+    deps: [Dep { name: "vt", source: .Blood, caps: [.Env] }, Dep { name: "toml", source: .Blood }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "image", source: .Blood }]
     ffi: Ffi {
         symbols: ["egl*", "gl*", "FT_*", "Fc*"]
         linux: Link { libs: ["EGL", "GLESv2", "freetype", "fontconfig"], ld_flags: ["-L/usr/lib"] }

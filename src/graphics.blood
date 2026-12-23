@@ -1,0 +1,243 @@
+/// Images from kitty's graphics protocol: the files they come from, and where they go. The
+/// emulator keeps the images and placements themselves.
+namespace terminal
+
+const IMAGE_MAX: u64 = 400 << 20
+
+/// Reads the file or shared memory an image transfer names.
+pub fn read_transfer(r: vt.KittyTransferRequest) -> Result<Vec<u8>, vt.KittyTransferError> needs { std.sys.Fs } {
+    let path = r.path
+    let temporary = false
+    match r.medium {
+        .SharedMem => {
+            let name = path.clone()
+            while name.starts_with("/") { name = name[1..].clone() }
+            if name.is_empty() || name.contains("/") { return .Err(.InvalidPath) }
+            path = "/dev/shm/$name"
+            temporary = true
+        },
+        .TempFile => {
+            let in_tmp = path.starts_with("/tmp/") || path.starts_with("/dev/shm/")
+            if !in_tmp || path.contains("/../") || !path.contains("tty-graphics-protocol") { return .Err(.AccessDenied) }
+            temporary = true
+        },
+        _ => {
+            if path.starts_with("/proc/") || path.starts_with("/sys/") || path.starts_with("/dev/") { return .Err(.AccessDenied) }
+        },
+    }
+    let max = std.num.min(r.max_bytes, IMAGE_MAX)
+    let data = read_part(path, r.offset, r.size, max)
+    if temporary && !r.is_query { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
+    data
+}
+
+priv fn read_part(path: str, offset: u64, size: u64, max: u64) -> Result<Vec<u8>, vt.KittyTransferError> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) { return .Err(.InvalidPath) }
+        if offset > st.len { return .Err(.InvalidOffset) }
+        let len = st.len - offset
+        if size > 0 { len = std.num.min(len, size) }
+        if len > max { return .Err(.TooLarge) }
+        let fd = std.sys.Fs.open(path, .Read)?
+        let out = std.bytes.Bytes.with_capacity(len)
+        while out.len() < len {
+            let n = std.sys.Fs.read_at(fd, offset + out.len(), len - out.len(), mut out) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { break }
+        }
+        std.sys.Fs.close_quiet(fd)
+        .Ok(std.bytes.Bytes.into_vec(out))
+    } catch {
+        std.sys.IoError { .. } => .Err(.NotFound)
+    }
+}
+
+pub struct Pixels {
+    pub w: u32
+    pub h: u32
+    /// Premultiplied RGBA.
+    pub data: Vec<u8>
+}
+
+pub fn premultiply(mut px: Vec<u8>) {
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let a = px[i + 3].to_u32()
+        if a != 255 {
+            for j in i..i + 3 { px[j] = ((px[j].to_u32() * a + 127) / 255).to_u8() }
+        }
+        i += 4
+    }
+}
+
+pub fn decode_image(bytes: [u8]) -> Option<Pixels> {
+    let img = image.decode(bytes, image.Caps.default()) catch {
+        image.Error.Malformed => return .None
+        image.Error.Unsupported => return .None
+        image.Error.PixelLimit { .. } => return .None
+    }
+    let p = Pixels { w: img.w, h: img.h, data: img.pixels }
+    premultiply(mut p.data)
+    .Some(p)
+}
+
+/// Three byte pixels as four.
+pub fn rgb_to_rgba(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len() / 3 * 4)
+    let i: u64 = 0
+    while i + 2 < b.len() {
+        out.push(b[i])
+        out.push(b[i + 1])
+        out.push(b[i + 2])
+        out.push(255)
+        i += 3
+    }
+    out
+}
+
+priv fn pixels_of(img: vt.KittyImage) -> Option<Pixels> {
+    match img.root {
+        .Png { bytes, .. } => decode_image(bytes.view_of()),
+        .Rgb(b) => .Some(Pixels { w: img.width, h: img.height, data: rgb_to_rgba(b.view_of()) }),
+        .Rgba(b) => {
+            let p = Pixels { w: img.width, h: img.height, data: copied(b.view_of()) }
+            premultiply(mut p.data)
+            .Some(p)
+        },
+    }
+}
+
+/// What the renderer knows an image of window `id` by.
+priv fn serial_of(id: u32, img: vt.KittyImage) -> u64 { (id.to_u64() << 40) | (img.root_gen & 0xff_ffff_ffff) }
+
+/// Gives the renderer the images it lacks, and adds the ones still in use to `live`.
+pub fn Session.send_images(s: Session, id: u32, mut r: Renderer, mut live: Set<u64>) needs { Gl } {
+    for img in s.t.sink.kitty.images {
+        let serial = serial_of(id, img)
+        live.insert(serial)
+        if r.has_image(serial) { continue }
+        // One that can't be decoded is a clear pixel, so it isn't tried again.
+        let p = pixels_of(img) ?? Pixels { w: 1, h: 1, data: [0, 0, 0, 0] }
+        r.add_image(serial, p.w, p.h, p.data)
+    }
+}
+
+priv fn Session.placed_at(s: Session, p: vt.KittyPlacement, depth: u64) -> Option<(i64, i64)> {
+    match p.anchor {
+        .Absolute { abs_row, col, .. } => .Some((abs_row.to_i64(), col.to_i64())),
+        .Virtual => .None,
+        .Relative { parent_image_id, parent_placement_id, offset_col, offset_row } => {
+            if depth > 8 { return .None }
+            for q in s.t.sink.kitty.placements {
+                if q.image_id == parent_image_id && q.alt_screen == p.alt_screen
+                    && (parent_placement_id == 0 || q.placement_id == parent_placement_id) {
+                    let .Some((row, col)) = s.placed_at(q, depth + 1) else { return .None }
+                    return .Some((row + offset_row.to_i64(), std.num.max(col + offset_col.to_i64(), 0)))
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// A placement's part of its image, in image pixels.
+priv fn source_of(p: vt.KittyPlacement, img: vt.KittyImage) -> Rect {
+    let x = std.num.min(p.src_x, img.width)
+    let y = std.num.min(p.src_y, img.height)
+    let w = if p.src_w == 0 { img.width - x } else { std.num.min(p.src_w, img.width - x) }
+    let h = if p.src_h == 0 { img.height - y } else { std.num.min(p.src_h, img.height - y) }
+    Rect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() }
+}
+
+/// The images to draw in a window's text area, whose top left corner is (ox, oy).
+pub fn Session.image_quads(s: Session, id: u32, ox: f32, oy: f32, cw: f32, ch: f32, height: f32) -> Vec<ImageQuad> {
+    let out: Vec<ImageQuad> = []
+    let kitty = s.t.sink.kitty
+    if kitty.placements.is_empty() { return out }
+    let alt = s.t.is_alt_screen()
+    let top = s.shown_line(0).to_i64()
+    for p in kitty.placements {
+        if p.alt_screen != alt { continue }
+        let .Some((row, col)) = s.placed_at(p, 0) else { continue }
+        let .Some(i) = kitty.get_image(p.image_id) else { continue }
+        let img = kitty.images[i]
+        let src = source_of(p, img)
+        if src.w == 0.0 || src.h == 0.0 { continue }
+        let x = ox + col.to_f32() * cw
+        let y = oy + (row - top).to_f32() * ch
+        let (w, h) = (src.w, src.h)
+        if p.req_cols > 0 && p.req_rows > 0 {
+            // Letterboxed in the cells it was given.
+            let (bw, bh) = (p.req_cols.to_f32() * cw, p.req_rows.to_f32() * ch)
+            let f = fmin(bw / src.w, bh / src.h)
+            w = src.w * f
+            h = src.h * f
+            x += (bw - w) / 2.0
+            y += (bh - h) / 2.0
+        } else if p.req_cols > 0 {
+            w = p.req_cols.to_f32() * cw
+            h = w * src.h / src.w
+        } else if p.req_rows > 0 {
+            h = p.req_rows.to_f32() * ch
+            w = h * src.w / src.h
+        }
+        x += fmin(p.cell_x_off.to_f32(), cw - 1.0)
+        y += fmin(p.cell_y_off.to_f32(), ch - 1.0)
+        if y > height || y + h < 0.0 { continue }
+        let (iw, ih) = (img.width.to_f32(), img.height.to_f32())
+        out.push(ImageQuad {
+            serial: serial_of(id, img)
+            z: p.z_index
+            quad: Quad {
+                x, y, w, h, u0: src.x / iw, v0: src.y / ih, u1: (src.x + src.w) / iw, v1: (src.y + src.h) / ih, kind: COLOR,
+            }
+        })
+    }
+    for run in s.t.kitty_viewport_placeholders() {
+        if s.placeholder_quad(run, id, ox, oy, cw, ch) is .Some(q) { out.push(q) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.z, b.z) }
+    out
+}
+
+/// The part of an image that a run of placeholder cells shows.
+priv fn Session.placeholder_quad(s: Session, run: vt.KittyVirtualRun, id: u32, ox: f32, oy: f32, cw: f32, ch: f32) -> Option<ImageQuad> {
+    let kitty = s.t.sink.kitty
+    let .Some(i) = kitty.get_image(run.image_id) else { return .None }
+    let img = kitty.images[i]
+    let found: Option<vt.KittyPlacement> = .None
+    for p in kitty.placements {
+        let mine = p.image_id == run.image_id && (run.placement_id == 0 || p.placement_id == run.placement_id)
+        if mine && p.anchor is .Virtual { found = .Some(p.clone()) }
+    }
+    let .Some(p) = found else { return .None }
+    let src = source_of(p, img)
+    if src.w == 0.0 || src.h == 0.0 { return .None }
+    let cols = std.num.max(p.cols, 1).to_f32()
+    let rows = std.num.max(p.rows, 1).to_f32()
+    let (bw, bh) = (cols * cw, rows * ch)
+    let scale = fmin(bw / src.w, bh / src.h)
+    let (iw, ih) = (src.w * scale, src.h * scale)
+    let (ix, iy) = ((bw - iw) / 2.0, (bh - ih) / 2.0)
+    let (cx, cy) = (run.src_col.to_f32() * cw, run.src_row.to_f32() * ch)
+    let (x0, x1) = (fmax(cx, ix), fmin(cx + run.width_cols.to_f32() * cw, ix + iw))
+    let (y0, y1) = (fmax(cy, iy), fmin(cy + run.height_rows.to_f32() * ch, iy + ih))
+    if x0 >= x1 || y0 >= y1 { return .None }
+    let (tw, th) = (img.width.to_f32(), img.height.to_f32())
+    .Some(ImageQuad {
+        serial: serial_of(id, img)
+        z: -1
+        quad: Quad {
+            x: ox + run.col.to_f32() * cw + x0 - cx, y: oy + run.row.to_f32() * ch + y0 - cy, w: x1 - x0, h: y1 - y0,
+            u0: (src.x + (x0 - ix) / scale) / tw, v0: (src.y + (y0 - iy) / scale) / th,
+            u1: (src.x + (x1 - ix) / scale) / tw, v1: (src.y + (y1 - iy) / scale) / th, kind: COLOR,
+        }
+    })
+}
+
+/// The bytes of a view, owned.
+pub fn copied(b: [u8]) -> Vec<u8> {
+    let v = std.bytes.Bytes.with_capacity(b.len())
+    v.push_bytes(b)
+    std.bytes.Bytes.into_vec(v)
+}
