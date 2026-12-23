@@ -84,7 +84,7 @@ pub fn Keyboard.modifiers(mut k: Keyboard, depressed: u32, latched: u32, locked:
 }
 
 priv fn full_sym(code: u32) -> Sym needs { Xkb } {
-    Sym { code, ch: Xkb.to_utf32(code), lower: Xkb.to_lower(code) }
+    Sym { code, ch: Xkb.to_utf32(code), lower: Xkb.to_utf32(Xkb.to_lower(code)) }
 }
 
 /// The key's unshifted keysym in a layout.

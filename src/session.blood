@@ -103,7 +103,12 @@ enum Found {
     Style(u8, u64),
     /// A reset of the terminal's modes.
     Reset(u64),
+    /// Asks for the size of a cell.
+    CellSize(u64),
 }
+
+/// Terminfo queries, which kitty's own terminfo entry already answers.
+const TERMINFO_QUERY: u32 = 1000
 
 priv fn starts(rest: [u8], what: str) -> bool {
     let n = std.num.min(rest.len(), what.len())
@@ -136,12 +141,17 @@ priv fn found_at(rest: [u8]) -> Found {
             if !digit && b != ' ' && b != '!' { return .Plain }
             if digit {
                 if rest.len() == 3 { return .Cut }
+                if b == '1' && rest[3] == '6' { return if rest.len() == 4 { .Cut } else if rest[4] == 't' { .CellSize(5) } else { .Plain } }
                 if rest[3] != ' ' { return .Plain }
                 return if rest.len() == 4 { .Cut } else if rest[4] == 'q' { .Style(b - '0', 5) } else { .Plain }
             }
             if rest.len() == 3 { return .Cut }
             if b == ' ' && rest[3] == 'q' { return .Style(0, 4) }
             if b == '!' && rest[3] == 'p' { .Reset(4) } else { .Plain }
+        },
+        'P' => {
+            if !starts(rest, "\x1bP+q") { return .Plain }
+            if rest.len() < 4 { .Cut } else { .String(TERMINFO_QUERY, 4) }
         },
         'c' => .Reset(2),
         _ => .Plain,
@@ -201,6 +211,16 @@ priv fn Session.scan(mut s: Session, data: [u8]) needs { std.sys.Fs } {
                     _ => .Block,
                 }
                 s.t.modes.cursor_blink = style % 2 == 1 || style == 0
+            },
+            .CellSize(len) => {
+                s.pass(data[from..esc])
+                at = esc + len
+                from = at
+                s.take_events()
+                if s.t.pixel_size() is .Some(px) {
+                    let (h, w) = (px.height.to_u64() / s.t.rows(), px.width.to_u64() / s.t.cols())
+                    s.replies.push_str("\x1b[6;$h;${w}t")
+                }
             },
             .Reset(len) => {
                 at = esc + len
