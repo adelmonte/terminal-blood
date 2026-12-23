@@ -1,0 +1,6 @@
+Package {
+    name: "terminal"
+    entry: "terminal.replay"
+    src: "src"
+    deps: [Dep { name: "vt", source: .Blood, caps: [.Env] }]
+}
