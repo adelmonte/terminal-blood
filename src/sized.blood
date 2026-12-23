@@ -1,0 +1,37 @@
+/// Text with its own size (OSC 66). The emulator only knows ordinary cells, so a block of sized
+/// text is written into it as private characters: the block's top left cell names an entry in the
+/// window's table, the others are filler. Erasing, scrolling and wrapping then just work.
+namespace terminal
+
+/// Unicode placeholders of images.
+pub const PLACEHOLDER: u32 = 0x10EEEE
+
+/// The first character that names an entry, and how many there are.
+const SIZED_BASE: u32 = 0x10_0000
+pub const SIZED_MAX: u64 = 0xE000
+pub const SIZED_FILLER: u32 = 0x10_E000
+
+pub struct SizedText {
+    pub text: str
+    /// Cells the block takes across; it is `scale` high.
+    pub cols: u32
+    pub scale: u32 = 1
+    /// The text is `num / den` of the block's scale, if `den` isn't 0.
+    pub num: u32 = 0
+    pub den: u32 = 0
+    /// 0 left or top, 1 right or bottom, 2 centered.
+    pub halign: u32 = 0
+    pub valign: u32 = 0
+}
+
+pub fn SizedText.font_scale(s: SizedText) -> f32 {
+    let part = if s.num > 0 && s.den > s.num { s.num.to_f32() / s.den.to_f32() } else { 1.0 }
+    s.scale.to_f32() * part
+}
+
+pub fn is_sized(c: u32) -> bool { c >= SIZED_BASE && c <= SIZED_FILLER }
+
+/// The table entry a character names; none for filler.
+pub fn sized_index(c: u32) -> Option<u64> { if c < SIZED_FILLER { .Some((c - SIZED_BASE).to_u64()) } else { .None } }
+
+pub fn sized_char(index: u64) -> u32 { SIZED_BASE + (index % SIZED_MAX).to_u32() }

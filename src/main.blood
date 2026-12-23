@@ -1,0 +1,13 @@
+namespace terminal
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Egl, Gl, Ft, Fc, std.Unsafe } {
+        let args = std.os.args()
+        if args.is_empty() { return 0 }
+        match args[0] {
+            "+replay" => replay.start(args),
+            "+frames" => frames.start(args[1]),
+            _ => 1,
+        }
+    }
+}

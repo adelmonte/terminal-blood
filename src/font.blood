@@ -1,0 +1,345 @@
+/// Font lookup (fontconfig), cell metrics and glyph rasterization (FreeType).
+namespace terminal
+
+pub const BOLD: u32 = 1
+pub const ITALIC: u32 = 2
+
+struct Face {
+    handle: u64
+    /// The pixel size it is set to, in 64ths; 0 before the first use.
+    size: i64 = 0
+}
+
+pub struct GlyphImage {
+    pub left: i32
+    pub top: i32
+    pub width: u32
+    pub height: u32
+    pub color: bool
+    /// Premultiplied RGBA.
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub cell_w: u32
+    pub cell_h: u32
+    /// From the top of the cell.
+    pub baseline: i32
+    pub underline_pos: i32
+    pub underline_thickness: u32
+    pub strike_pos: i32
+}
+
+@derive(Copy)
+pub struct GlyphKey {
+    pub face: u64
+    pub glyph: u32
+}
+
+pub struct Fonts {
+    priv library: u64
+    priv family: str
+    /// Regular, bold, italic, bold italic, then fallbacks.
+    priv faces: Vec<Face>
+    /// Fallback faces by "path:index".
+    priv fallbacks: Map<str, u64>
+    /// Text pixel size at scale 1.
+    pub px: f32
+    pub metrics: Metrics
+}
+
+pub struct FontError { pub message: str }
+
+/// A font file and which font in it.
+struct FontFile {
+    path: str
+    index: i32
+}
+
+const FC_FAMILY: std.ffi.CStr = c"family"
+const FC_STYLE: std.ffi.CStr = c"style"
+const FC_FILE: std.ffi.CStr = c"file"
+const FC_INDEX: std.ffi.CStr = c"index"
+const FC_CHARSET: std.ffi.CStr = c"charset"
+
+const LOAD_NO_BITMAP: i32 = 8
+const LOAD_NO_SCALE: i32 = 1
+const LOAD_NO_AUTOHINT: i32 = 0x8000
+const LOAD_TARGET_LCD: i32 = 0x30000
+const LOAD_COLOR: i32 = 0x100000
+
+/// The best match for a family with a style, or that has a character (0 for any).
+priv fn find_font(family: str, style: str, c: u32) -> Option<FontFile> needs { Fc, std.Unsafe } {
+    let p = Fc.pattern_create()
+    if p == 0 { return .None }
+    defer { Fc.pattern_destroy(p) }
+    provide { std.mem.Arena } {
+        let f = std.ffi.CStr.from_str(family) catch { _ => return .None }
+        Fc.add_string(p, FC_FAMILY, f)
+        if !style.is_empty() {
+            let s = std.ffi.CStr.from_str(style) catch { _ => return .None }
+            let _ = Fc.add_string(p, FC_STYLE, s)
+        }
+    }
+    if c != 0 {
+        let cs = Fc.charset_create()
+        Fc.charset_add(cs, c)
+        Fc.add_charset(p, FC_CHARSET, cs)
+        Fc.charset_destroy(cs)
+    }
+    Fc.substitute(0, p, 0)
+    Fc.default_substitute(p)
+    let result: [i32; 1] = [0]
+    let m = Fc.match_font(0, p, mut result)
+    if m == 0 { return .None }
+    defer { Fc.pattern_destroy(m) }
+    let path: [u64; 1] = [0]
+    if Fc.get_string(m, FC_FILE, 0, mut path) != 0 { return .None }
+    let index: [i32; 1] = [0]
+    if Fc.get_integer(m, FC_INDEX, 0, mut index) != 0 { index[0] = 0 }
+    .Some(FontFile { path: peek_text(path[0]), index: std.num.max(index[0], 0) })
+}
+
+priv fn open_face(library: u64, file: FontFile) -> Option<Face> needs { Ft } {
+    let out: [u64; 1] = [0]
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(file.path) catch { _ => return .None }
+        if Ft.new_face(library, path, file.index.to_i64(), mut out) != 0 { return .None }
+    }
+    .Some(Face { handle: out[0] })
+}
+
+/// Opens the regular, bold, italic and bold italic faces at `size` points for a display `scale`.
+pub fn Fonts.open(cfg: FontConfig, size: f32, scale: f64) -> Fonts needs { Ft, Fc, std.Unsafe } fails { FontError } {
+    let lib: [u64; 1] = [0]
+    if Ft.init(mut lib) != 0 { fail FontError { message: "FreeType failed to start" } }
+    let faces: Vec<Face> = []
+    for style in cfg.styles {
+        let face: Option<Face> = .None
+        for family in [cfg.family.clone(), "monospace"] {
+            if face is .None {
+                if find_font(family, style, 0) is .Some(file) { face = open_face(lib[0], file) }
+            }
+        }
+        let .Some(f) = face else { fail FontError { message: "no font found for \"${cfg.family}\" \"$style\"" } }
+        faces.push(f)
+    }
+    let px = size * 96.0 / 72.0 * scale.to_f32()
+    let metrics = measure(faces[0].handle, px, cfg)
+    Fonts { library: lib[0], family: cfg.family.clone(), faces, fallbacks: Map.new(), px, metrics }
+}
+
+/// Changes the pixel size; glyphs must be rasterized anew.
+pub fn Fonts.set_size(mut f: Fonts, cfg: FontConfig, size: f32, scale: f64) needs { Ft, std.Unsafe } {
+    f.px = size * 96.0 / 72.0 * scale.to_f32()
+    f.metrics = measure(f.faces[0].handle, f.px, cfg)
+}
+
+/// The face and glyph that draw `c` in `style` (BOLD | ITALIC).
+pub fn Fonts.glyph(mut f: Fonts, c: u32, style: u32) -> Option<GlyphKey> needs { Ft, Fc, std.Unsafe } {
+    let first = (style & 3).to_u64()
+    let g = Ft.char_index(f.faces[first].handle, c.to_u64())
+    if g != 0 { return .Some(GlyphKey { face: first, glyph: g }) }
+    for i in 0..f.faces.len() {
+        g = Ft.char_index(f.faces[i].handle, c.to_u64())
+        if g != 0 { return .Some(GlyphKey { face: i, glyph: g }) }
+    }
+    let .Some(file) = find_font(f.family, "", c) else { return .None }
+    let name = "${file.path}:${file.index}"
+    let at = f.faces.len()
+    if f.fallbacks.lookup(name) is .Some(i) {
+        at = i
+    } else {
+        let .Some(face) = open_face(f.library, file) else { return .None }
+        f.faces.push(face)
+        f.fallbacks.insert(name, at)
+    }
+    g = Ft.char_index(f.faces[at].handle, c.to_u64())
+    if g != 0 { .Some(GlyphKey { face: at, glyph: g }) } else { .None }
+}
+
+/// Picks the bitmap size to scale to `px`: the smallest one at least that large, or the largest.
+/// Returns its pixels per em.
+priv fn pick_strike(face: u64, px: f32) -> f32 needs { Ft, std.Unsafe } {
+    let count = peek<i32>(face + 56)
+    let sizes = peek<u64>(face + 64)
+    let best: i32 = 0
+    let best_ppem: f32 = 0.0
+    for i in 0..count {
+        let ppem = peek<i64>(sizes + i.to_u64() * 32 + 24).to_f32() / 64.0
+        let better = if best_ppem < px { ppem > best_ppem } else { ppem >= px && ppem < best_ppem }
+        if better {
+            best = i
+            best_ppem = ppem
+        }
+    }
+    Ft.select_size(face, best)
+    best_ppem
+}
+
+/// Rasterizes a glyph at `scale` times the font size; `cells` is how many cells it may span (color
+/// glyphs are scaled down to fit).
+pub fn Fonts.rasterize(mut f: Fonts, key: GlyphKey, cells: u32, scale: f32) -> Option<GlyphImage> needs { Ft, std.Unsafe } {
+    let face = f.faces[key.face].handle
+    let flags = peek<i64>(face + 16)
+    let scalable = flags & 1 != 0
+    let px = f.px * scale
+    let ratio: f32 = 1.0
+    if scalable {
+        let size = std.f32.round(px * 64.0).to_i64()
+        if f.faces[key.face].size != size {
+            f.faces[key.face].size = size
+            Ft.set_char_size(face, 0, size, 72, 72)
+        }
+    } else {
+        let ppem = pick_strike(face, px)
+        if ppem > 0.0 { ratio = px / ppem }
+    }
+    // Vertical hinting only, from the font's own instructions.
+    let load = if flags & 0x4000 != 0 { LOAD_COLOR } else if scalable { LOAD_NO_BITMAP | LOAD_NO_AUTOHINT | LOAD_TARGET_LCD } else { 0 }
+    if Ft.load_glyph(face, key.glyph, load) != 0 { return .None }
+    let slot = peek<u64>(face + 152)
+    if peek<u32>(slot + 144) != 0x62697473 && Ft.render_glyph(slot, 0) != 0 { return .None }
+    let height = peek<u32>(slot + 152)
+    let width = peek<u32>(slot + 156)
+    let pitch = peek<i32>(slot + 160).to_i64()
+    let from = peek<u64>(slot + 168)
+    let mode = peek<u8>(slot + 178)
+    let left = peek<i32>(slot + 192)
+    let top = peek<i32>(slot + 196)
+    if width == 0 || height == 0 || pitch < 0 { return .None }
+    let data: Vec<u8> = Vec.with_capacity_u8(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height.to_u64() {
+        let row = from + y * pitch.to_u64()
+        for x in 0..width.to_u64() {
+            if mode == 7 {
+                data.push(peek<u8>(row + x * 4 + 2))
+                data.push(peek<u8>(row + x * 4 + 1))
+                data.push(peek<u8>(row + x * 4))
+                data.push(peek<u8>(row + x * 4 + 3))
+            } else {
+                let a: u8 = if mode == 1 {
+                    if peek<u8>(row + x / 8) >> (7 - (x % 8).to_u8()) & 1 != 0 { 255 } else { 0 }
+                } else {
+                    peek<u8>(row + x)
+                }
+                data.push(255)
+                data.push(255)
+                data.push(255)
+                data.push(a)
+            }
+        }
+    }
+    let g = GlyphImage { left, top, width, height, color: mode == 7, data }
+    if g.color { g = f.fit(g, cells, scale, ratio) }
+    .Some(g)
+}
+
+/// Scales a color glyph by `ratio`, and further down if it is larger than its cells; then it is
+/// centered in them.
+priv fn Fonts.fit(f: Fonts, g: GlyphImage, cells: u32, scale: f32, ratio: f32) -> GlyphImage {
+    let m = f.metrics
+    let max_w = (m.cell_w.to_f32() * cells.to_f32() * scale).to_u32()
+    let max_h = (m.cell_h.to_f32() * scale).to_u32()
+    let w = std.num.max((g.width.to_f32() * ratio).to_u32(), 1)
+    let h = std.num.max((g.height.to_f32() * ratio).to_u32(), 1)
+    let left = (g.left.to_f32() * ratio).to_i32()
+    let top = (g.top.to_f32() * ratio).to_i32()
+    if h > max_h || w > max_w {
+        let r = fmin(max_h.to_f32() / h.to_f32(), max_w.to_f32() / w.to_f32())
+        w = std.num.max(std.f32.round(w.to_f32() * r).to_u32(), 1)
+        h = std.num.max(std.f32.round(h.to_f32() * r).to_u32(), 1)
+        left = std.num.max((max_w.to_i32() - w.to_i32()) / 2, 0)
+        top = (m.baseline.to_f32() * scale).to_i32() - (max_h.to_i32() - h.to_i32()) / 2
+    }
+    let data = if w == g.width && h == g.height { g.data.clone() } else { resize_rgba(g.data, g.width, g.height, w, h) }
+    GlyphImage { left, top, width: w, height: h, color: true, data }
+}
+
+/// Area-averaging resize of premultiplied RGBA.
+pub fn resize_rgba(from: [u8], fw: u32, fh: u32, w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    let (sx, sy) = (fw.to_f32() / w.to_f32(), fh.to_f32() / h.to_f32())
+    for y in 0..h {
+        let y0 = y.to_f32() * sy
+        let y1 = fmin(y0 + sy, fh.to_f32())
+        for x in 0..w {
+            let x0 = x.to_f32() * sx
+            let x1 = fmin(x0 + sx, fw.to_f32())
+            let acc: [f32; 4] = [0.0; 4]
+            let area: f32 = 0.0
+            let j = y0.to_u32()
+            while j.to_f32() < y1 && j < fh {
+                let wy = fmin(y1, j.to_f32() + 1.0) - fmax(y0, j.to_f32())
+                let i = x0.to_u32()
+                while i.to_f32() < x1 && i < fw {
+                    let part = wy * (fmin(x1, i.to_f32() + 1.0) - fmax(x0, i.to_f32()))
+                    let at = (j.to_u64() * fw.to_u64() + i.to_u64()) * 4
+                    for c in 0..4 { acc[c] += from[at + c].to_f32() * part }
+                    area += part
+                    i += 1
+                }
+                j += 1
+            }
+            for c in 0..4 { out.push(fmin(acc[c] / fmax(area, 0.0001) + 0.5, 255.0).to_u8()) }
+        }
+    }
+    out
+}
+
+priv fn signed(at: u64) -> f32 needs { std.Unsafe } { peek<i16>(at).to_f32() }
+
+priv fn rounded(v: f32) -> i32 { std.f32.round(v).to_i32() }
+
+/// Cell metrics from the regular face at `px` pixels per em.
+priv fn measure(face: u64, px: f32, cfg: FontConfig) -> Metrics needs { Ft, std.Unsafe } {
+    let s = px / fmax(peek<u16>(face + 136).to_f32(), 1.0)
+    let ascent: f32 = 0.0
+    let descent: f32 = 0.0
+    let gap: f32 = 0.0
+    let average: f32 = 0.0
+    let x_height: f32 = 0.0
+    let stroke: f32 = 0.0
+    let underline: f32 = 0.0
+    let os2 = Ft.sfnt_table(face, 2)
+    if os2 != 0 {
+        average = signed(os2 + 2)
+        stroke = signed(os2 + 26)
+        if peek<u16>(os2) >= 2 { x_height = signed(os2 + 120) }
+        if peek<u16>(os2 + 84) & 0x80 != 0 {
+            ascent = signed(os2 + 90)
+            descent = -signed(os2 + 92)
+            gap = signed(os2 + 94)
+        }
+    }
+    let hhea = Ft.sfnt_table(face, 3)
+    if hhea != 0 && ascent == 0.0 {
+        ascent = signed(hhea + 8)
+        descent = -signed(hhea + 10)
+        gap = signed(hhea + 12)
+    }
+    let post = Ft.sfnt_table(face, 5)
+    if post != 0 {
+        underline = signed(post + 16)
+        stroke = signed(post + 18)
+    }
+    let zero = Ft.char_index(face, '0')
+    let advance = average
+    if zero != 0 && Ft.load_glyph(face, zero, LOAD_NO_SCALE) == 0 {
+        advance = peek<i64>(peek<u64>(face + 152) + 80).to_f32()
+    }
+    let cell_w = std.num.max(rounded(advance * s) + cfg.adjust_column_width, 1)
+    let cell_h = std.num.max(rounded((ascent + descent + gap) * s) + cfg.adjust_line_height, 1)
+    // Spread the height adjustment evenly above and below the text.
+    let baseline = rounded(ascent * s) + cfg.adjust_line_height / 2
+    let thickness = std.num.max(rounded(stroke * s), 1)
+    Metrics {
+        cell_w: cell_w.to_u32(),
+        cell_h: cell_h.to_u32(),
+        baseline,
+        underline_pos: std.num.min(baseline - rounded(underline * s), cell_h - thickness),
+        underline_thickness: thickness.to_u32(),
+        strike_pos: baseline - rounded(x_height / 2.0 * s),
+    }
+}

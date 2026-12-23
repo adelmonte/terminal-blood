@@ -1,0 +1,966 @@
+/// OpenGL ES 3 rendering through EGL: one instanced draw of rectangles and glyphs from an atlas.
+namespace terminal
+
+const VERTEX: str = """
+#version 300 es
+layout(location = 0) in vec4 a_rect;
+layout(location = 1) in vec4 a_uv;
+layout(location = 2) in vec4 a_color;
+layout(location = 3) in float a_kind;
+uniform vec2 u_viewport;
+out vec2 v_uv;
+out vec4 v_color;
+flat out int v_kind;
+void main() {
+    vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    vec2 pos = a_rect.xy + corner * a_rect.zw;
+    gl_Position = vec4(pos / u_viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+    v_uv = mix(a_uv.xy, a_uv.zw, corner);
+    v_color = a_color;
+    v_kind = int(a_kind);
+}
+"""
+
+const FRAGMENT: str = """
+#version 300 es
+precision mediump float;
+in vec2 v_uv;
+in vec4 v_color;
+flat in int v_kind;
+uniform sampler2D u_atlas;
+out vec4 o;
+void main() {
+    if (v_kind == 0) {
+        o = vec4(v_color.rgb * v_color.a, v_color.a);
+    } else if (v_kind == 1) {
+        float a = texture(u_atlas, v_uv).a * v_color.a;
+        o = vec4(v_color.rgb * a, a);
+    } else {
+        o = texture(u_atlas, v_uv) * v_color.a;
+    }
+}
+"""
+
+/// The cursor trail: one filled quadrilateral.
+const TRAIL_VERTEX: str = """
+#version 300 es
+layout(location = 0) in vec2 a_pos;
+uniform vec2 u_viewport;
+void main() {
+    gl_Position = vec4(a_pos / u_viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+}
+"""
+
+const TRAIL_FRAGMENT: str = """
+#version 300 es
+precision mediump float;
+uniform vec4 u_color;
+out vec4 o;
+void main() {
+    o = vec4(u_color.rgb * u_color.a, u_color.a);
+}
+"""
+
+const TEXTURE_2D: u32 = 0x0DE1
+const ARRAY_BUFFER: u32 = 0x8892
+const STREAM_DRAW: u32 = 0x88E0
+const RGBA: u32 = 0x1908
+const UNSIGNED_BYTE: u32 = 0x1401
+const FLOAT: u32 = 0x1406
+const SCISSOR_TEST: u32 = 0x0C11
+const NEAREST: i32 = 0x2600
+const LINEAR: i32 = 0x2601
+const REPEAT: i32 = 0x2901
+const CLAMP: i32 = 0x812F
+const QUAD_BYTES: u64 = 40
+
+/// How a quad is filled: with its color, its color through the atlas's alpha, or the texture.
+const SOLID: f32 = 0.0
+const MASK: f32 = 1.0
+const COLOR: f32 = 2.0
+
+/// One instance: a rectangle in device pixels, its texture corners, and an RGBA color.
+@repr(C)
+@derive(Copy)
+pub struct Quad {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub u0: f32 = 0.0
+    pub v0: f32 = 0.0
+    pub u1: f32 = 0.0
+    pub v1: f32 = 0.0
+    pub color: u32 = 0xffff_ffff
+    pub kind: f32 = SOLID
+}
+
+/// A corner, in device pixels.
+@derive(Copy, Eq)
+pub struct Spot {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// Top left, top right, bottom right, bottom left.
+@derive(Copy, Eq)
+pub struct Corners {
+    pub a: Spot
+    pub b: Spot
+    pub c: Spot
+    pub d: Spot
+}
+
+/// Window decoration: borders and the tab bar.
+pub enum Drawn {
+    Fill(Rect, vt.Rgb),
+    Poly(Corners, vt.Rgb),
+    /// Text from its top left corner, one cell per column.
+    Text { x: f32, y: f32, text: str, color: vt.Rgb },
+}
+
+/// An image drawn this frame.
+@derive(Copy)
+pub struct ImageQuad {
+    pub serial: u64
+    pub z: i32
+    pub quad: Quad
+}
+
+/// The link under the pointer.
+@derive(Eq)
+pub enum Hover {
+    Nothing,
+    /// Detected text, both ends included.
+    Range(vt.AbsPoint, vt.AbsPoint),
+    /// Every cell of an OSC 8 link.
+    Link(str, str),
+}
+
+/// How a terminal is drawn this time.
+pub struct Look {
+    pub area: Rect
+    pub pad: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub focused: bool = true
+    pub cursor_visible: bool = true
+    /// Cursor opacity, for fading blinks.
+    pub cursor_alpha: f32 = 1.0
+    pub cursor_shape: Shape = .Block
+    /// Where the cursor trail is, while it is animating.
+    pub trail: Option<Corners> = .None
+    pub cursor_color: vt.Rgb
+    pub cursor_text: Option<vt.Rgb> = .None
+    pub selection: Option<(vt.AbsPoint, vt.AbsPoint)> = .None
+    pub selection_fg: Option<vt.Rgb> = .None
+    pub selection_bg: Option<vt.Rgb> = .None
+    pub hover: Hover = .Nothing
+    pub url_color: Option<vt.Rgb> = .None
+    pub scrollbar: Option<ScrollbarConfig> = .None
+    /// Changes with the terminal's palette.
+    pub palette_serial: u64 = 0
+}
+
+/// Everything that isn't about one row is the same.
+priv fn Look.same_rows(a: Look, b: Look) -> bool {
+    a.area == b.area && a.pad == b.pad && a.scale == b.scale && a.cursor_color == b.cursor_color
+        && a.cursor_text == b.cursor_text && a.selection_fg == b.selection_fg && a.selection_bg == b.selection_bg
+        && a.hover == b.hover && a.url_color == b.url_color && a.palette_serial == b.palette_serial
+}
+
+/// Where a window's scrollbar handle runs, in device pixels.
+@derive(Copy)
+pub struct Scrollbar {
+    pub top: f32
+    pub track: f32
+    pub handle: f32
+    pub history: u64
+}
+
+/// The scrollbar of a terminal drawn in `area`, if it has history.
+pub fn Scrollbar.of(t: vt.Terminal, area: Rect, pad: f32, ch: f32, min_lines: f32) -> Option<Scrollbar> {
+    let history = if t.is_alt_screen() { 0 } else { t.scrollback_len() }
+    if history == 0 { return .None }
+    let track = area.h - 2.0 * pad
+    let total = (history + t.rows()).to_f32()
+    let handle = fmin(fmax(track * t.rows().to_f32() / total, min_lines * ch), track)
+    .Some(Scrollbar { top: area.y + pad, track, handle, history })
+}
+
+pub fn Scrollbar.handle_top(b: Scrollbar, scroll: u64) -> f32 {
+    let at = (b.history - std.num.min(scroll, b.history)).to_f32() / b.history.to_f32()
+    b.top + (b.track - b.handle) * at
+}
+
+/// The scroll that puts the handle's top at `y`.
+pub fn Scrollbar.scroll_at(b: Scrollbar, y: f32) -> u64 {
+    let room = b.track - b.handle
+    let at = if room > 0.0 { fclamp((y - b.top) / room, 0.0, 1.0) } else { 1.0 }
+    b.history - std.num.min(std.f32.round(at * b.history.to_f32()).to_u64(), b.history)
+}
+
+const ATLAS: u32 = 2048
+
+@derive(Copy)
+struct AtlasGlyph {
+    known: bool = false
+    /// Something to draw.
+    ink: bool = false
+    color: bool = false
+    x: u32 = 0
+    y: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+    left: i32 = 0
+    top: i32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+struct GlyphSlot {
+    c: u32
+    /// Style, and cells spanned.
+    how: u32
+    /// Scale in 65536ths.
+    scale: u32
+}
+
+struct Atlas {
+    x: u32 = 0
+    y: u32 = 0
+    row_h: u32 = 0
+    full: bool = false
+    /// ASCII at scale 1, by style and character.
+    ascii: Vec<AtlasGlyph>
+    others: Map<GlyphSlot, AtlasGlyph>
+}
+
+priv fn Atlas.new() -> Atlas { Atlas { ascii: Vec.filled(512, AtlasGlyph {}), others: Map.new() } }
+
+priv fn Atlas.alloc(mut a: Atlas, w: u32, h: u32) -> Option<(u32, u32)> {
+    if a.x + w + 1 > ATLAS {
+        a.x = 0
+        a.y += a.row_h + 1
+        a.row_h = 0
+    }
+    if a.y + h + 1 > ATLAS || w + 1 > ATLAS {
+        a.full = true
+        return .None
+    }
+    let at = (a.x, a.y)
+    a.x += w + 1
+    a.row_h = std.num.max(a.row_h, h)
+    .Some(at)
+}
+
+/// What a row's quads were made from.
+@derive(Copy, Eq)
+struct RowSig {
+    key: vt.RowKey
+    /// Selected columns, `from..to`.
+    from: u64 = 0
+    to: u64 = 0
+    /// The cursor's column, look and opacity if it is on this row.
+    cursor: u64 = 0
+}
+
+/// A row's quads, with y counted from the row's top.
+struct RowQuads {
+    sig: Option<RowSig> = .None
+    bg: Vec<Quad>
+    fg: Vec<Quad>
+}
+
+/// What a terminal looked like when it was last drawn; unchanged rows are drawn from it.
+struct Built {
+    id: u32
+    look: Look
+    cols: u64
+    instance: u64
+    rows: Vec<RowQuads>
+}
+
+pub struct Renderer {
+    priv display: u64
+    priv context: u64
+    priv surface: u64
+    priv program: u32
+    priv vao: u32
+    priv vbo: u32
+    priv texture: u32
+    priv viewport_at: i32
+    priv trail_program: u32
+    priv trail_vao: u32
+    priv trail_vbo: u32
+    priv trail_viewport_at: i32
+    priv trail_color_at: i32
+    priv atlas: Atlas
+    priv background: Option<(u32, u32, u32)>
+    /// Image textures by serial.
+    priv textures: Map<u64, u32>
+    priv bg: Vec<Quad>
+    priv fg: Vec<Quad>
+    priv built: Vec<Built>
+    pub width: u32
+    pub height: u32
+}
+
+pub struct RenderError { pub message: str }
+
+priv fn egl_fail(what: str) -> RenderError needs { Egl } { RenderError { message: "$what: EGL error ${Egl.get_error()}" } }
+
+/// How to get a drawing surface: a window's `wl_egl_window`, or none for tests.
+@derive(Copy)
+pub enum Target {
+    Window { display: u64, window: u64 },
+    Offscreen,
+}
+
+pub fn Renderer.open(target: Target, width: u32, height: u32) -> Renderer needs { Egl, Gl } fails { RenderError } {
+    let display = match target {
+        .Window { display: d, .. } => Egl.get_display(d),
+        // EGL_PLATFORM_SURFACELESS_MESA
+        .Offscreen => Egl.get_platform_display(0x31DD, 0, 0),
+    }
+    if display == 0 { fail RenderError { message: "no EGL display" } }
+    if Egl.initialize(display, 0, 0) == 0 { fail egl_fail("eglInitialize") }
+    if Egl.bind_api(0x30A0) == 0 { fail egl_fail("eglBindAPI") }
+    // Eight bits per channel, a window or pbuffer surface, OpenGL ES 3.
+    let kind: i32 = if target is .Offscreen { 1 } else { 4 }
+    let attrs: [i32; 13] = [0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3033, kind, 0x3040, 0x40, 0x3038]
+    let config: [u64; 1] = [0]
+    let count: [i32; 1] = [0]
+    if Egl.choose_config(display, attrs, mut config, 1, mut count) == 0 || count[0] < 1 {
+        fail RenderError { message: "no EGL config with alpha and GLES 3" }
+    }
+    let context = Egl.create_context(display, config[0], 0, [0x3098, 3, 0x3038])
+    if context == 0 { fail egl_fail("eglCreateContext") }
+    let surface = match target {
+        .Window { window, .. } => Egl.create_window_surface(display, config[0], window, 0),
+        .Offscreen => Egl.create_pbuffer_surface(display, config[0], [0x3057, width.to_i32(), 0x3056, height.to_i32(), 0x3038]),
+    }
+    if surface == 0 { fail egl_fail("creating the EGL surface") }
+    if Egl.make_current(display, surface, surface, context) == 0 { fail egl_fail("eglMakeCurrent") }
+    // Frame callbacks pace drawing; don't block in eglSwapBuffers.
+    Egl.swap_interval(display, 0)
+
+    let program = build_program(VERTEX, FRAGMENT)?
+    Gl.use_program(program)
+    let viewport_at = Gl.uniform_location(program, c"u_viewport")
+    Gl.uniform1i(Gl.uniform_location(program, c"u_atlas"), 0)
+    let vao = one_name(.VertexArray)
+    Gl.bind_vertex_array(vao)
+    let vbo = one_name(.Buffer)
+    Gl.bind_buffer(ARRAY_BUFFER, vbo)
+    let stride = QUAD_BYTES.to_i32()
+    Gl.vertex_attrib(0, 4, FLOAT, 0, stride, 0)
+    Gl.vertex_attrib(1, 4, FLOAT, 0, stride, 16)
+    Gl.vertex_attrib(2, 4, UNSIGNED_BYTE, 1, stride, 32)
+    Gl.vertex_attrib(3, 1, FLOAT, 0, stride, 36)
+    for i in 0..4 {
+        let at = i.to_u32()
+        Gl.enable_vertex_attrib(at)
+        Gl.vertex_attrib_divisor(at, 1)
+    }
+    let texture = one_name(.Texture)
+    Gl.bind_texture(TEXTURE_2D, texture)
+    let side = ATLAS.to_i32()
+    Gl.tex_empty(TEXTURE_2D, 0, 0x8058, side, side, 0, RGBA, UNSIGNED_BYTE, 0)
+    texture_mode(NEAREST, CLAMP)
+    // Premultiplied blending.
+    Gl.enable(0x0BE2)
+    Gl.blend_func(1, 0x0303)
+
+    let trail_program = build_program(TRAIL_VERTEX, TRAIL_FRAGMENT)?
+    let trail_vao = one_name(.VertexArray)
+    Gl.bind_vertex_array(trail_vao)
+    let trail_vbo = one_name(.Buffer)
+    Gl.bind_buffer(ARRAY_BUFFER, trail_vbo)
+    Gl.enable_vertex_attrib(0)
+    Gl.vertex_attrib(0, 2, FLOAT, 0, 8, 0)
+    Renderer {
+        display,
+        context,
+        surface,
+        program,
+        vao,
+        vbo,
+        texture,
+        viewport_at,
+        trail_program,
+        trail_vao,
+        trail_vbo,
+        trail_viewport_at: Gl.uniform_location(trail_program, c"u_viewport"),
+        trail_color_at: Gl.uniform_location(trail_program, c"u_color"),
+        atlas: Atlas.new(),
+        background: .None,
+        textures: Map.new(),
+        bg: [],
+        fg: [],
+        built: [],
+        width,
+        height,
+    }
+}
+
+@derive(Copy)
+enum Named { VertexArray, Buffer, Texture }
+
+priv fn one_name(kind: Named) -> u32 needs { Gl } {
+    let out: [u32; 1] = [0]
+    match kind {
+        .VertexArray => Gl.gen_vertex_arrays(1, mut out),
+        .Buffer => Gl.gen_buffers(1, mut out),
+        .Texture => Gl.gen_textures(1, mut out),
+    }
+    out[0]
+}
+
+priv fn build_program(vertex: str, fragment: str) -> u32 needs { Gl } fails { RenderError } {
+    let program = Gl.create_program()
+    let ok: [i32; 1] = [0]
+    let parts: [(u32, str); 2] = [(0x8B31, vertex.clone()), (0x8B30, fragment.clone())]
+    for part in parts {
+        let shader = Gl.create_shader(part.0)
+        provide { std.mem.Arena } {
+            let text = std.ffi.CStr.from_str(part.1) catch { _ => fail RenderError { message: "a shader has a zero byte" } }
+            Gl.shader_source(shader, 1, [text.as_ptr()], 0)
+        }
+        Gl.compile_shader(shader)
+        Gl.shader_iv(shader, 0x8B81, mut ok)
+        if ok[0] == 0 {
+            let log: Vec<u8> = Vec.zeroed_u8(1024)
+            Gl.shader_log(shader, 1024, 0, mut log)
+            fail RenderError { message: "shader: ${std.text.from_utf8_lossy(log)}" }
+        }
+        Gl.attach_shader(program, shader)
+    }
+    Gl.link_program(program)
+    Gl.program_iv(program, 0x8B82, mut ok)
+    if ok[0] == 0 { fail RenderError { message: "the shader program doesn't link" } }
+    program
+}
+
+priv fn texture_mode(filter: i32, wrap: i32) needs { Gl } {
+    Gl.tex_parameter(TEXTURE_2D, 0x2801, filter)
+    Gl.tex_parameter(TEXTURE_2D, 0x2800, filter)
+    Gl.tex_parameter(TEXTURE_2D, 0x2802, wrap)
+    Gl.tex_parameter(TEXTURE_2D, 0x2803, wrap)
+}
+
+/// A new texture holding premultiplied RGBA.
+priv fn upload(w: u32, h: u32, data: [u8], filter: i32, wrap: i32) -> u32 needs { Gl } {
+    let t = one_name(.Texture)
+    Gl.bind_texture(TEXTURE_2D, t)
+    Gl.pixel_store(0x0CF5, 1)
+    Gl.tex_image(TEXTURE_2D, 0, 0x8058, w.to_i32(), h.to_i32(), 0, RGBA, UNSIGNED_BYTE, data)
+    texture_mode(filter, wrap)
+    t
+}
+
+pub fn Renderer.close(mut r: Renderer) needs { Egl } {
+    Egl.make_current(r.display, 0, 0, 0)
+    Egl.destroy_surface(r.display, r.surface)
+    let _ = Egl.destroy_context(r.display, r.context)
+}
+
+/// The window's size changed (its `wl_egl_window` is resized separately).
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) {
+    if r.width == width && r.height == height { return }
+    r.built.clear()
+    r.width = width
+    r.height = height
+}
+
+/// Sets the image tiled under the text.
+pub fn Renderer.set_background(mut r: Renderer, w: u32, h: u32, data: [u8]) needs { Gl } {
+    if r.background is .Some(old) { Gl.delete_textures(1, [old.0]) }
+    r.background = .Some((upload(w, h, data, NEAREST, REPEAT), w, h))
+}
+
+pub fn Renderer.has_image(r: Renderer, serial: u64) -> bool { r.textures.contains(serial) }
+
+pub fn Renderer.add_image(mut r: Renderer, serial: u64, w: u32, h: u32, data: [u8]) needs { Gl } {
+    if r.textures.lookup(serial) is .Some(old) { Gl.delete_textures(1, [old]) }
+    r.textures.insert(serial, upload(w, h, data, LINEAR, CLAMP))
+}
+
+/// Drops the textures of images not in `live`.
+pub fn Renderer.keep_images(mut r: Renderer, live: Set<u64>) needs { Gl } {
+    let gone: Vec<u64> = []
+    for serial in r.textures.keys_view() {
+        if !live.contains(serial) { gone.push(serial) }
+    }
+    for serial in gone {
+        if r.textures.remove(serial) is .Some(old) { Gl.delete_textures(1, [old]) }
+    }
+}
+
+/// Forgets rasterized glyphs (after a font size change).
+pub fn Renderer.clear_glyphs(mut r: Renderer) {
+    r.atlas = Atlas.new()
+    r.built.clear()
+}
+
+/// Forgets how the windows not in `shown` were last drawn.
+pub fn Renderer.keep_built(mut r: Renderer, shown: [u32]) {
+    let i: u64 = 0
+    while i < r.built.len() {
+        if index_of(shown, r.built[i].id) is .Some(_) {
+            i += 1
+        } else {
+            let last = r.built.len() - 1
+            r.built.swap(i, last)
+            let _ = r.built.try_pop()
+        }
+    }
+}
+
+pub fn pack(c: vt.Rgb, a: u8) -> u32 {
+    c.r.to_u32() | c.g.to_u32() << 8 | c.b.to_u32() << 16 | a.to_u32() << 24
+}
+
+/// Rasterizes a glyph into the atlas.
+priv fn Renderer.load_glyph(mut r: Renderer, mut fonts: Fonts, slot: GlyphSlot, scale: f32) -> AtlasGlyph needs { Gl, Ft, Fc, std.Unsafe } {
+    let nothing = AtlasGlyph { known: true }
+    let .Some(key) = fonts.glyph(slot.c, slot.how & 3) else { return nothing }
+    let .Some(img) = fonts.rasterize(key, slot.how >> 2, scale) else { return nothing }
+    let .Some(at) = r.atlas.alloc(img.width, img.height) else { return AtlasGlyph {} }
+    Gl.bind_texture(TEXTURE_2D, r.texture)
+    Gl.pixel_store(0x0CF5, 1)
+    Gl.tex_sub_image(
+        TEXTURE_2D, 0, at.0.to_i32(), at.1.to_i32(), img.width.to_i32(), img.height.to_i32(), RGBA, UNSIGNED_BYTE, img.data,
+    )
+    AtlasGlyph {
+        known: true, ink: true, color: img.color, x: at.0, y: at.1, w: img.width, h: img.height, left: img.left, top: img.top,
+    }
+}
+
+/// Queues glyph `c` with its pen at (x, baseline y).
+priv fn Renderer.push_glyph(
+    mut r: Renderer, mut fonts: Fonts, mut out: Vec<Quad>, c: u32, style: u32, cells: u32, scale: f32, x: f32, y: f32,
+    color: u32,
+) needs { Gl, Ft, Fc, std.Unsafe } {
+    let quick = c < 128 && scale == 1.0 && cells == 1
+    let at = (style * 128 + (c & 127)).to_u64()
+    let slot = GlyphSlot { c, how: style | cells << 2, scale: (scale * 65536.0).to_u32() }
+    let g = if quick { r.atlas.ascii[at] } else { r.atlas.others.lookup(slot) ?? AtlasGlyph {} }
+    if !g.known {
+        g = r.load_glyph(mut fonts, slot, scale)
+        if g.known {
+            if quick { r.atlas.ascii[at] = g } else { r.atlas.others.insert(slot, g) }
+        }
+    }
+    if !g.ink { return }
+    let s = ATLAS.to_f32()
+    out.push(Quad {
+        x: x + g.left.to_f32(),
+        y: y - g.top.to_f32(),
+        w: g.w.to_f32(),
+        h: g.h.to_f32(),
+        u0: g.x.to_f32() / s,
+        v0: g.y.to_f32() / s,
+        u1: (g.x + g.w).to_f32() / s,
+        v1: (g.y + g.h).to_f32() / s,
+        color,
+        kind: if g.color { COLOR } else { MASK },
+    })
+}
+
+priv fn draw_quads(quads: [Quad], texture: u32) needs { Gl } {
+    if quads.is_empty() { return }
+    Gl.buffer_quads(ARRAY_BUFFER, quads.len() * QUAD_BYTES, quads, STREAM_DRAW)
+    Gl.bind_texture(TEXTURE_2D, texture)
+    Gl.draw_instanced(5, 0, 4, quads.len().to_i32())
+}
+
+priv fn Renderer.draw_corners(r: Renderer, c: Corners, color: vt.Rgb) needs { Gl } {
+    Gl.use_program(r.trail_program)
+    Gl.uniform2f(r.trail_viewport_at, r.width.to_f32(), r.height.to_f32())
+    Gl.uniform4f(r.trail_color_at, color.r.to_f32() / 255.0, color.g.to_f32() / 255.0, color.b.to_f32() / 255.0, 1.0)
+    Gl.bind_vertex_array(r.trail_vao)
+    Gl.bind_buffer(ARRAY_BUFFER, r.trail_vbo)
+    // Strip order: top left, top right, bottom left, bottom right.
+    Gl.buffer_floats(ARRAY_BUFFER, 32, [c.a.x, c.a.y, c.b.x, c.b.y, c.d.x, c.d.y, c.c.x, c.c.y], STREAM_DRAW)
+    Gl.draw_arrays(5, 0, 4)
+    Gl.use_program(r.program)
+    Gl.bind_vertex_array(r.vao)
+    Gl.bind_buffer(ARRAY_BUFFER, r.vbo)
+}
+
+/// Starts a frame: clears to the background color and tiles the background image.
+pub fn Renderer.begin(r: Renderer, bg: vt.Rgb, opacity: f32) needs { Gl } {
+    let a = fclamp(opacity, 0.0, 1.0)
+    let (w, h) = (r.width.to_f32(), r.height.to_f32())
+    Gl.viewport(0, 0, r.width.to_i32(), r.height.to_i32())
+    Gl.clear_color(bg.r.to_f32() / 255.0 * a, bg.g.to_f32() / 255.0 * a, bg.b.to_f32() / 255.0 * a, a)
+    Gl.clear(0x4000)
+    Gl.use_program(r.program)
+    Gl.uniform2f(r.viewport_at, w, h)
+    Gl.bind_vertex_array(r.vao)
+    Gl.bind_buffer(ARRAY_BUFFER, r.vbo)
+    Gl.active_texture(0x84C0)
+    if r.background is .Some(b) {
+        draw_quads([Quad { x: 0.0, y: 0.0, w, h, u1: w / b.1.to_f32(), v1: h / b.2.to_f32(), kind: COLOR }], b.0)
+    }
+}
+
+/// Presents the frame. The caller requests the frame callback before this commits.
+pub fn Renderer.finish(r: Renderer) needs { Egl } { let _ = Egl.swap_buffers(r.display, r.surface) }
+
+/// Reads the frame back as RGBA, bottom row first.
+pub fn Renderer.read_back(r: Renderer) -> Vec<u8> needs { Gl } {
+    let out: Vec<u8> = Vec.zeroed_u8(r.width.to_u64() * r.height.to_u64() * 4)
+    Gl.read_pixels(0, 0, r.width.to_i32(), r.height.to_i32(), RGBA, UNSIGNED_BYTE, mut out)
+    out
+}
+
+/// Images under everything, even cell backgrounds.
+const BELOW_BG: i32 = -1073741824
+
+priv fn Renderer.draw_images(r: Renderer, images: [ImageQuad], from: i64, to: i64) needs { Gl } {
+    for q in images {
+        let z = q.z.to_i64()
+        if z >= from && z < to {
+            if r.textures.lookup(q.serial) is .Some(t) { draw_quads([q.quad], t) }
+        }
+    }
+}
+
+/// Draws terminal `id` in its area (device pixels, padding included), clipped to it. `images` are
+/// in drawing order.
+pub fn Renderer.draw_term(
+    mut r: Renderer, id: u32, t: vt.Terminal, sized: [SizedText], mut fonts: Fonts, move look: Look, images: [ImageQuad],
+) needs { Gl, Ft, Fc, std.Unsafe } {
+    let color = look.cursor_color
+    let trail = look.trail
+    let area = look.area
+    let bar = look.scrollbar_quad(t, fonts.metrics)
+    r.prepare(id, t, sized, mut fonts, move look)
+    if bar is .Some(q) { r.fg.push(q) }
+    Gl.enable(SCISSOR_TEST)
+    Gl.scissor(
+        area.x.to_i32(), r.height.to_i32() - (area.y + area.h).to_i32(), area.w.to_i32(), area.h.to_i32(),
+    )
+    r.draw_images(images, -0x8000_0000, BELOW_BG.to_i64())
+    draw_quads(r.bg, r.texture)
+    if trail is .Some(c) { r.draw_corners(c, color) }
+    r.draw_images(images, BELOW_BG.to_i64(), 0)
+    draw_quads(r.fg, r.texture)
+    r.draw_images(images, 0, 0x8000_0000)
+    Gl.disable(SCISSOR_TEST)
+}
+
+priv fn Look.scrollbar_quad(l: Look, t: vt.Terminal, m: Metrics) -> Option<Quad> {
+    let .Some(s) = l.scrollbar else { return .None }
+    let .Some(bar) = Scrollbar.of(t, l.area, l.pad, m.cell_h.to_f32(), s.min_handle_height) else { return .None }
+    let w = fmax(std.f32.round(s.width * l.scale), 1.0)
+    let a = (fclamp(s.opacity, 0.0, 1.0) * 255.0).to_u8()
+    .Some(Quad {
+        x: l.area.x + l.area.w - w,
+        y: bar.handle_top(t.viewport_offset()),
+        w,
+        h: bar.handle,
+        color: pack(t.palette_color(.Foreground), a),
+    })
+}
+
+/// Fills `bg` and `fg`, making anew only the rows that changed.
+priv fn Renderer.prepare(
+    mut r: Renderer, id: u32, t: vt.Terminal, sized: [SizedText], mut fonts: Fonts, move look: Look,
+) needs { Gl, Ft, Fc, std.Unsafe } {
+    let rows = t.rows()
+    let old = Built { id, look, cols: t.cols(), instance: t.instance_id(), rows: [] }
+    for i in 0..r.built.len() {
+        if r.built[i].id != id { continue }
+        let last = r.built.len() - 1
+        r.built.swap(i, last)
+        if r.built.try_pop() is .Some(b) {
+            let kept = b.instance == old.instance && b.cols == old.cols && b.look.same_rows(old.look)
+            old.rows = b.rows
+            if !kept {
+                for row in mut old.rows { row.sig = .None }
+            }
+        }
+        break
+    }
+    while old.rows.len() < rows { old.rows.push(RowQuads { bg: [], fg: [] }) }
+    while old.rows.len() > rows { let _ = old.rows.try_pop() }
+
+    // Scrolled text: move the rows to where they are now.
+    if rows > 1 {
+        let first = t.row_key(0)
+        for k in 1..rows {
+            if old.rows[k].sig is .Some(s) {
+                if s.key == first {
+                    rotate_left(mut old.rows, k)
+                    break
+                }
+            }
+        }
+    }
+
+    for attempt in 0..2 {
+        r.atlas.full = false
+        for y in 0..rows {
+            let sig = old.look.row_sig(t, y)
+            if old.rows[y].sig == .Some(sig) { continue }
+            old.rows[y].sig = .Some(sig)
+            let bg = std.mem.take(mut old.rows[y].bg)
+            let fg = std.mem.take(mut old.rows[y].fg)
+            bg.clear()
+            fg.clear()
+            r.build_row(t, sized, mut fonts, old.look, y, sig, mut bg, mut fg)
+            old.rows[y].bg = bg
+            old.rows[y].fg = fg
+        }
+        if !r.atlas.full || attempt == 1 { break }
+        r.clear_glyphs()
+        for row in mut old.rows { row.sig = .None }
+    }
+
+    r.bg.clear()
+    r.fg.clear()
+    let top = old.look.area.y + old.look.pad
+    let ch = fonts.metrics.cell_h.to_f32()
+    for y in 0..rows {
+        let dy = top + y.to_f32() * ch
+        for q in old.rows[y].bg { r.bg.push(Quad { y: q.y + dy, ..q }) }
+        for q in old.rows[y].fg { r.fg.push(Quad { y: q.y + dy, ..q }) }
+    }
+    r.built.push(old)
+}
+
+priv fn rotate_left(mut rows: Vec<RowQuads>, k: u64) {
+    let n = rows.len()
+    std.slice.rotate(mut rows, 0, k, n)
+}
+
+/// What decides how viewport row `y` looks.
+priv fn Look.row_sig(l: Look, t: vt.Terminal, y: u64) -> RowSig {
+    let sig = RowSig { key: t.row_key(y) }
+    let scroll = t.viewport_offset()
+    if l.selection is .Some(s) {
+        let line = t.scrollback_len() - scroll + y
+        if line >= s.0.abs_row && line <= s.1.abs_row {
+            sig.from = if line == s.0.abs_row { s.0.col } else { 0 }
+            sig.to = if line == s.1.abs_row { s.1.col + 1 } else { std.u32.MAX.to_u64() }
+        }
+    }
+    let c = t.cursor()
+    if l.cursor_visible && c.row == y && scroll == 0 && c.visible && t.modes().cursor_visible {
+        let shape: u64 = match l.cursor_shape {
+            .Block => 0,
+            .Beam => 1,
+            .Underline => 2,
+        }
+        sig.cursor = c.col + 1 | shape << 32 | (if l.focused { 1 } else { 0 }) << 34 | (l.cursor_alpha * 1000.0).to_u64() << 35
+    }
+    sig
+}
+
+priv fn mix(a: u8, b: u8, t: f32) -> u8 { std.f32.round(a.to_f32() + (b.to_f32() - a.to_f32()) * t).to_u8() }
+
+priv fn color_of(t: vt.Terminal, c: vt.Color, fg: bool) -> vt.Rgb {
+    match c {
+        .Default => t.palette_color(if fg { .Foreground } else { .Background }),
+        .Indexed(i) => t.palette_color(.Palette(i)),
+        .Rgb { r, g, b } => vt.Rgb { r, g, b },
+    }
+}
+
+/// Makes the quads of viewport row `y`.
+priv fn Renderer.build_row(
+    mut r: Renderer, t: vt.Terminal, sized: [SizedText], mut fonts: Fonts, look: Look, y: u64, sig: RowSig,
+    mut bg_out: Vec<Quad>, mut fg_out: Vec<Quad>,
+) needs { Gl, Ft, Fc, std.Unsafe } {
+    let m = fonts.metrics
+    let (cw, ch) = (m.cell_w.to_f32(), m.cell_h.to_f32())
+    let left = look.area.x + look.pad
+    let default_bg = t.palette_color(.Background)
+    let line = t.scrollback_len() - t.viewport_offset() + y
+    let thick = m.underline_thickness.to_f32()
+    let cursor_col = if sig.cursor == 0 { std.u64.MAX } else { (sig.cursor & 0xffff_ffff) - 1 }
+    let ca = fclamp(look.cursor_alpha, 0.0, 1.0)
+    let cursor_color = pack(look.cursor_color, (ca * 255.0).to_u8())
+
+    let style = vt.Style.default()
+    let style_id: u32 = 0x1_0000
+    let base_fg = default_bg
+    let base_bg = default_bg
+    let under_color = default_bg
+    let bg_set = false
+    let inverse = false
+    let face: u32 = 0
+    let under: u64 = 0
+    for x in 0..t.cols() {
+        let cell = t.cell(y, x)
+        let width = cell.width()
+        if width is .WideTail { continue }
+        let plain_empty = cell.is_empty() && cell.style_id() == 0
+        let selected = x >= sig.from && x < sig.to
+        let is_cursor = x == cursor_col
+        if plain_empty && !selected && !is_cursor && look.hover is .Nothing { continue }
+        let tag = cell.tag_bits()
+        let id = if tag >= vt.TAG_BG_PALETTE { 0x1_0000 } else { cell.style_id().to_u32() }
+        if id != style_id || id == 0x1_0000 {
+            style_id = id
+            style = t.style_at(y, x)
+            base_fg = color_of(t, style.fg(), true)
+            base_bg = color_of(t, style.bg(), false)
+            bg_set = !(style.bg() is .Default)
+            inverse = style.has_attr(vt.ATTR_REVERSE)
+            if inverse {
+                let swap = base_fg
+                base_fg = base_bg
+                base_bg = swap
+                bg_set = true
+            }
+            under_color = if style.underline_color() is .Default { base_fg } else { color_of(t, style.underline_color(), true) }
+            face = (if style.has_attr(vt.ATTR_BOLD) { BOLD } else { 0 }) | (if style.has_attr(vt.ATTR_ITALIC) { ITALIC } else { 0 })
+            under = style.underline().to_u64()
+        }
+        let span: f32 = if width is .Wide { 2.0 } else { 1.0 }
+        let px = left + x.to_f32() * cw
+        let fg = base_fg
+        let bg = base_bg
+        if selected {
+            if look.selection_fg is .None && look.selection_bg is .None {
+                fg = default_bg
+                bg = t.palette_color(.Foreground)
+            } else {
+                fg = look.selection_fg ?? fg
+                bg = look.selection_bg ?? bg
+            }
+        }
+        if style.has_attr(vt.ATTR_DIM) && !(selected && look.selection_fg is .Some(_)) {
+            fg = vt.Rgb {
+                r: ((fg.r.to_u32() + bg.r.to_u32()) / 2).to_u8(),
+                g: ((fg.g.to_u32() + bg.g.to_u32()) / 2).to_u8(),
+                b: ((fg.b.to_u32() + bg.b.to_u32()) / 2).to_u8(),
+            }
+        }
+        let block = is_cursor && look.focused && look.cursor_shape is .Block
+        if (bg_set || selected) && (bg != default_bg || inverse || selected) {
+            bg_out.push(Quad { x: px, y: 0.0, w: cw * span, h: ch, color: pack(bg, 255) })
+        }
+        if block {
+            bg_out.push(Quad { x: px, y: 0.0, w: cw * span, h: ch, color: cursor_color })
+            let text = look.cursor_text ?? default_bg
+            fg = vt.Rgb { r: mix(fg.r, text.r, ca), g: mix(fg.g, text.g, ca), b: mix(fg.b, text.b, ca) }
+        }
+        let hovered = match look.hover {
+            .Nothing => false,
+            .Range(a, b) => !(line < a.abs_row || line == a.abs_row && x < a.col || line > b.abs_row || line == b.abs_row && x > b.col),
+            .Link(link, uri) => {
+                if !cell.has_hyperlink() { false } else if t.hyperlink_at(y, x) is .Some(h) { h.id == link && h.uri == uri } else { false }
+            }
+        }
+        if hovered {
+            fg_out.push(Quad { x: px, y: m.underline_pos.to_f32(), w: cw * span, h: thick, color: pack(look.url_color ?? fg, 255) })
+        }
+        let ink = pack(fg, 255)
+        if !style.has_attr(vt.ATTR_HIDDEN) {
+            let baseline = m.baseline.to_f32()
+            let cells: u32 = if width is .Wide { 2 } else { 1 }
+            if tag == vt.TAG_GRAPHEME {
+                for c in t.grapheme_at(y, x).chars() {
+                    let code: u32 = c
+                    if code == PLACEHOLDER { break }
+                    r.push_glyph(mut fonts, mut fg_out, code, face, cells, 1.0, px, baseline, ink)
+                }
+            } else {
+                let c = cell.codepoint()
+                if is_sized(c) {
+                    if sized_index(c) is .Some(i) {
+                        if i < sized.len() { r.push_sized(mut fonts, mut fg_out, sized[i], face, px, ink) }
+                    }
+                } else if c > ' ' && c != PLACEHOLDER {
+                    r.push_glyph(mut fonts, mut fg_out, c, face, cells, 1.0, px, baseline, ink)
+                }
+            }
+            if under != 0 && !(cell.codepoint() == PLACEHOLDER) {
+                let color = if selected || style.underline_color() is .Default { fg } else { under_color }
+                let at = m.underline_pos.to_f32()
+                fg_out.push(Quad { x: px, y: at, w: cw * span, h: thick, color: pack(color, 255) })
+                if under == 2 {
+                    fg_out.push(Quad { x: px, y: fmax(at - 2.0 * thick, 0.0), w: cw * span, h: thick, color: pack(color, 255) })
+                }
+            }
+            if style.has_attr(vt.ATTR_STRIKE) {
+                fg_out.push(Quad { x: px, y: m.strike_pos.to_f32(), w: cw * span, h: thick, color: ink })
+            }
+        }
+        if is_cursor && !block {
+            let w = cw * span
+            if !look.focused {
+                let e = fmax(std.f32.round(look.scale), 1.0)
+                fg_out.push(Quad { x: px, y: 0.0, w, h: e, color: cursor_color })
+                fg_out.push(Quad { x: px, y: ch - e, w, h: e, color: cursor_color })
+                fg_out.push(Quad { x: px, y: 0.0, w: e, h: ch, color: cursor_color })
+                fg_out.push(Quad { x: px + w - e, y: 0.0, w: e, h: ch, color: cursor_color })
+            } else if look.cursor_shape is .Beam {
+                fg_out.push(Quad { x: px, y: 0.0, w: fmax(std.f32.round(1.5 * look.scale), 1.0), h: ch, color: cursor_color })
+            } else {
+                let h = fmax(std.f32.round(2.0 * look.scale), 1.0)
+                fg_out.push(Quad { x: px, y: ch - h, w, h, color: cursor_color })
+            }
+        }
+    }
+}
+
+/// Queues text with its own size (OSC 66), whose block starts at column position `px`.
+priv fn Renderer.push_sized(
+    mut r: Renderer, mut fonts: Fonts, mut out: Vec<Quad>, s: SizedText, face: u32, px: f32, ink: u32,
+) needs { Gl, Ft, Fc, std.Unsafe } {
+    let m = fonts.metrics
+    let (cw, ch) = (m.cell_w.to_f32(), m.cell_h.to_f32())
+    let scale = s.font_scale()
+    let text_w = ui.tokens.str_width_with(s.text, .Unicode).to_f32() * cw * scale
+    let (bw, bh) = (s.cols.to_f32() * cw, s.scale.to_f32() * ch)
+    let line_h = ch * scale
+    let ox = if s.halign == 1 { bw - text_w } else if s.halign == 2 { (bw - text_w) / 2.0 } else { 0.0 }
+    let oy = if s.valign == 1 { bh - line_h } else if s.valign == 2 { (bh - line_h) / 2.0 } else { 0.0 }
+    let baseline = std.f32.round(oy + m.baseline.to_f32() * scale)
+    let pen = std.f32.round(px + ox)
+    let last = pen
+    for c in s.text.chars() {
+        let code: u32 = c
+        let w = ui.tokens.scalar_width(code)
+        if code != ' ' {
+            r.push_glyph(mut fonts, mut out, code, face, std.num.max(w, 1).to_u32(), scale, if w == 0 { last } else { pen }, baseline, ink)
+        }
+        if w > 0 {
+            last = pen
+            pen += w.to_f32() * cw * scale
+        }
+    }
+}
+
+/// Draws rectangles, filled quadrilaterals and text, in order.
+pub fn Renderer.draw_shapes(mut r: Renderer, mut fonts: Fonts, shapes: [Drawn]) needs { Gl, Ft, Fc, std.Unsafe } {
+    let out: Vec<Quad> = []
+    let baseline = fonts.metrics.baseline.to_f32()
+    let cw = fonts.metrics.cell_w.to_f32()
+    for s in shapes {
+        match s {
+            .Fill(a, color) => out.push(Quad { x: a.x, y: a.y, w: a.w, h: a.h, color: pack(color, 255) }),
+            .Poly(corners, color) => {
+                draw_quads(out, r.texture)
+                out.clear()
+                r.draw_corners(corners, color)
+            }
+            .Text { x, y, text, color } => {
+                let pen = x
+                for c in text.chars() {
+                    let code: u32 = c
+                    let w = ui.tokens.scalar_width(code)
+                    if code != ' ' {
+                        r.push_glyph(mut fonts, mut out, code, 0, std.num.max(w, 1).to_u32(), 1.0, pen, y + baseline, pack(color, 255))
+                    }
+                    pen += w.to_f32() * cw
+                }
+            }
+        }
+    }
+    draw_quads(out, r.texture)
+}

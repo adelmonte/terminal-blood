@@ -1,0 +1,108 @@
+/// The C libraries: EGL, OpenGL ES, FreeType and fontconfig. Handles and pointers are plain
+/// addresses.
+namespace terminal
+
+pub extern service Egl {
+    fn get_display(native: u64) -> u64 = "eglGetDisplay"
+    fn get_platform_display(platform: u32, native: u64, attrs: u64) -> u64 = "eglGetPlatformDisplay"
+    fn initialize(d: u64, major: u64, minor: u64) -> u32 = "eglInitialize"
+    fn bind_api(api: u32) -> u32 = "eglBindAPI"
+    fn choose_config(d: u64, @ptr attrs: [i32], @ptr mut out: [u64], size: i32, @ptr mut n: [i32]) -> u32 = "eglChooseConfig"
+    fn create_context(d: u64, c: u64, share: u64, @ptr attrs: [i32]) -> u64 = "eglCreateContext"
+    fn create_window_surface(d: u64, c: u64, window: u64, attrs: u64) -> u64 = "eglCreateWindowSurface"
+    fn create_pbuffer_surface(d: u64, c: u64, @ptr attrs: [i32]) -> u64 = "eglCreatePbufferSurface"
+    fn make_current(d: u64, draw: u64, read: u64, ctx: u64) -> u32 = "eglMakeCurrent"
+    fn swap_interval(d: u64, n: i32) -> u32 = "eglSwapInterval"
+    fn swap_buffers(d: u64, s: u64) -> u32 = "eglSwapBuffers"
+    fn destroy_surface(d: u64, s: u64) -> u32 = "eglDestroySurface"
+    fn destroy_context(d: u64, c: u64) -> u32 = "eglDestroyContext"
+    fn get_error() -> i32 = "eglGetError"
+}
+
+pub extern service Gl {
+    fn create_shader(kind: u32) -> u32 = "glCreateShader"
+    fn shader_source(shader: u32, n: i32, @ptr text: [u64], lengths: u64) = "glShaderSource"
+    fn compile_shader(shader: u32) = "glCompileShader"
+    fn shader_iv(shader: u32, what: u32, @ptr mut out: [i32]) = "glGetShaderiv"
+    fn shader_log(shader: u32, size: i32, len: u64, @ptr mut out: [u8]) = "glGetShaderInfoLog"
+    fn create_program() -> u32 = "glCreateProgram"
+    fn attach_shader(program: u32, shader: u32) = "glAttachShader"
+    fn link_program(program: u32) = "glLinkProgram"
+    fn program_iv(program: u32, what: u32, @ptr mut out: [i32]) = "glGetProgramiv"
+    fn use_program(program: u32) = "glUseProgram"
+    fn uniform_location(program: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation"
+    fn uniform1i(at: i32, v: i32) = "glUniform1i"
+    fn uniform2f(at: i32, a: f32, b: f32) = "glUniform2f"
+    fn uniform4f(at: i32, a: f32, b: f32, c: f32, d: f32) = "glUniform4f"
+    fn gen_vertex_arrays(n: i32, @ptr mut out: [u32]) = "glGenVertexArrays"
+    fn bind_vertex_array(v: u32) = "glBindVertexArray"
+    fn gen_buffers(n: i32, @ptr mut out: [u32]) = "glGenBuffers"
+    fn bind_buffer(target: u32, b: u32) = "glBindBuffer"
+    fn buffer_quads(target: u32, size: u64, @ptr data: [Quad], usage: u32) = "glBufferData"
+    fn buffer_floats(target: u32, size: u64, @ptr data: [f32], usage: u32) = "glBufferData"
+    fn enable_vertex_attrib(i: u32) = "glEnableVertexAttribArray"
+    fn vertex_attrib(i: u32, size: i32, kind: u32, normalized: u8, stride: i32, at: u64) = "glVertexAttribPointer"
+    fn vertex_attrib_divisor(i: u32, n: u32) = "glVertexAttribDivisor"
+    fn gen_textures(n: i32, @ptr mut out: [u32]) = "glGenTextures"
+    fn delete_textures(n: i32, @ptr textures: [u32]) = "glDeleteTextures"
+    fn bind_texture(target: u32, t: u32) = "glBindTexture"
+    fn active_texture(t: u32) = "glActiveTexture"
+    fn pixel_store(what: u32, v: i32) = "glPixelStorei"
+    fn tex_parameter(target: u32, what: u32, v: i32) = "glTexParameteri"
+    fn tex_empty(target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, data: u64) = "glTexImage2D"
+    fn tex_image(target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, @ptr data: [u8]) = "glTexImage2D"
+    fn tex_sub_image(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr data: [u8]) = "glTexSubImage2D"
+    fn enable(what: u32) = "glEnable"
+    fn disable(what: u32) = "glDisable"
+    fn blend_func(a: u32, b: u32) = "glBlendFunc"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn scissor(x: i32, y: i32, w: i32, h: i32) = "glScissor"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn draw_arrays(mode: u32, first: i32, n: i32) = "glDrawArrays"
+    fn draw_instanced(mode: u32, first: i32, n: i32, instances: i32) = "glDrawArraysInstanced"
+    fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr mut out: [u8]) = "glReadPixels"
+}
+
+pub extern service Ft {
+    fn init(@ptr mut lib: [u64]) -> i32 = "FT_Init_FreeType"
+    fn new_face(lib: u64, path: std.ffi.CStr, index: i64, @ptr mut face: [u64]) -> i32 = "FT_New_Face"
+    fn done_face(face: u64) -> i32 = "FT_Done_Face"
+    fn set_char_size(face: u64, w: i64, h: i64, hr: u32, vr: u32) -> i32 = "FT_Set_Char_Size"
+    fn select_size(face: u64, strike: i32) -> i32 = "FT_Select_Size"
+    fn char_index(face: u64, c: u64) -> u32 = "FT_Get_Char_Index"
+    fn load_glyph(face: u64, glyph: u32, flags: i32) -> i32 = "FT_Load_Glyph"
+    fn render_glyph(slot: u64, mode: u32) -> i32 = "FT_Render_Glyph"
+    fn sfnt_table(face: u64, which: u32) -> u64 = "FT_Get_Sfnt_Table"
+}
+
+pub extern service Fc {
+    fn pattern_create() -> u64 = "FcPatternCreate"
+    fn pattern_destroy(p: u64) = "FcPatternDestroy"
+    fn add_string(p: u64, name: std.ffi.CStr, v: std.ffi.CStr) -> i32 = "FcPatternAddString"
+    fn add_charset(p: u64, name: std.ffi.CStr, cs: u64) -> i32 = "FcPatternAddCharSet"
+    fn get_string(p: u64, name: std.ffi.CStr, n: i32, @ptr mut out: [u64]) -> i32 = "FcPatternGetString"
+    fn get_integer(p: u64, name: std.ffi.CStr, n: i32, @ptr mut out: [i32]) -> i32 = "FcPatternGetInteger"
+    fn substitute(config: u64, p: u64, kind: u32) -> i32 = "FcConfigSubstitute"
+    fn default_substitute(p: u64) = "FcDefaultSubstitute"
+    fn match_font(config: u64, p: u64, @ptr mut result: [i32]) -> u64 = "FcFontMatch"
+    fn charset_create() -> u64 = "FcCharSetCreate"
+    fn charset_add(cs: u64, c: u32) -> i32 = "FcCharSetAddChar"
+    fn charset_destroy(cs: u64) = "FcCharSetDestroy"
+}
+
+/// Reads a value from C memory.
+pub fn peek<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+
+/// Copies a C string.
+pub fn peek_text(at: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let p = at
+    loop {
+        let b = peek<u8>(p)
+        if b == 0 { break }
+        out.push(b)
+        p += 1
+    }
+    std.text.from_utf8_lossy(out)
+}

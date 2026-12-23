@@ -1,0 +1,54 @@
+/// Draws terminal output without a window, to compare frames: `terminal +frames DIR` reads `DIR/input` and
+/// writes `DIR/{a,b,c,d}.blood`.
+namespace frames
+
+/// The exit status.
+pub fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, terminal.Egl, terminal.Gl, terminal.Ft, terminal.Fc, std.Unsafe } {
+    let problem = ""
+    try { run(dir)? } catch {
+        terminal.FontError { message } => problem = message,
+        terminal.RenderError { message } => problem = message,
+        std.sys.IoError { .. } => problem = "cannot read or write",
+    }
+    if problem.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(problem)
+    1
+}
+
+const W: u32 = 900
+const H: u32 = 600
+
+priv fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio, terminal.Egl, terminal.Gl, terminal.Ft, terminal.Fc, std.Unsafe }
+    fails { terminal.FontError, terminal.RenderError, std.sys.IoError } {
+    let c = terminal.Config.new()
+    c.font.family = "JetBrainsMonoNL NF"
+    c.font.styles = ["Light", "Bold", "Light Italic", "Bold Italic"]
+    c.font.adjust_line_height = -3
+    c.font.adjust_column_width = -1
+    let fonts = terminal.Fonts.open(c.font, 10.0, 1.5)?
+    std.sys.Stdio.eprintln("${fonts.metrics}")
+    let r = terminal.Renderer.open(.Offscreen, W, H)?
+    let t = vt.Terminal.new(20, 60)
+    t.set_palette(c.vt_palette())
+    t.feed(std.sys.Fs.read("$dir/input")?)
+    let shots: [(str, terminal.Shape, f32, bool); 4] = [
+        ("a", .Block, 1.0, true), ("b", .Beam, 0.5, true), ("c", .Underline, 1.0, true), ("d", .Block, 0.7, false),
+    ]
+    for s in shots {
+        let look = terminal.Look {
+            area: terminal.Rect { w: W.to_f32(), h: H.to_f32() },
+            pad: 10.0,
+            scale: 1.5,
+            focused: s.3,
+            cursor_alpha: s.2,
+            cursor_shape: s.1,
+            cursor_color: t.palette_color(.Foreground),
+            cursor_text: .Some(terminal.rgb(0x111111)),
+            scrollbar: .Some(terminal.ScrollbarConfig {}),
+        }
+        r.begin(t.palette_color(.Background), 0.6)
+        r.draw_term(1, t, [], mut fonts, move look, [])
+        std.sys.Fs.write("$dir/${s.0}.blood", r.read_back())?
+    }
+    r.close()
+}
