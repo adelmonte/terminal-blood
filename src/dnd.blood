@@ -438,6 +438,7 @@ pub fn App.text_drag_press(mut a: App, pane: u32) -> bool needs { Machine } {
 /// Starts a Wayland drag; returns its source.
 priv fn App.start_drag(mut a: App, mimes: [str], actions: u32, icon: u64, serial: u32) -> u64 needs { Machine } {
     let source = a.win.c.child(a.win.data_manager, 0, "wl_data_source", [.New])
+    a.sources.push(source)
     for m in mimes { a.win.c.send(source, 0, [.Text(m.clone())]) }
     a.win.c.send(source, 2, [.Uint(actions)])
     a.win.c.send(a.win.data_device, 0, [.Obj(source), .Obj(a.win.surface), .Obj(icon), .Uint(serial)])
@@ -477,7 +478,7 @@ priv fn App.end_drag(mut a: App) needs { Machine } {
     let d = now.clone()
     a.dnd.drag = .None
     for (_, fd) in d.waiting { let _ = Sys.close(fd) }
-    if d.source != 0 { a.win.c.end(d.source, 1) }
+    if d.source != 0 { a.end_source(d.source) }
     if d.icon != 0 { a.win.c.end(d.icon, 0) }
 }
 
@@ -748,18 +749,18 @@ pub fn App.drag_event(mut a: App, e: WlEvent) needs { Machine } {
         if e.op == 2 || e.op == 4 {
             let icon = d.icon
             a.dnd.text_drag = .None
-            a.win.c.end(e.target, 1)
+            a.end_source(e.target)
             a.win.c.end(icon, 0)
         }
         return
     }
     let .Some(d) = a.dnd.drag else {
         // A clipboard we replaced.
-        if e.op == 2 { a.win.c.end(e.target, 1) }
+        if e.op == 2 { a.end_source(e.target) }
         return
     }
     if d.source != e.target {
-        if e.op == 2 { a.win.c.end(e.target, 1) }
+        if e.op == 2 { a.end_source(e.target) }
         return
     }
     match e.op {

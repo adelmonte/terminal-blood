@@ -184,6 +184,8 @@ pub struct App {
     pub offers: Vec<Offer>
     selection_offer: u64 = 0
     clipboard: Option<(u64, str)> = .None
+    /// The data sources we made and haven't ended: the clipboard's, the drags'.
+    sources: Vec<u64> = []
     pub readings: Vec<Reading>
     pub writings: Vec<Outgoing>
     pub dnd: Dnd
@@ -639,6 +641,7 @@ pub fn App.window_argv(a: App) -> Vec<str> needs { std.sys.Fs } {
 pub fn App.set_clipboard(mut a: App, move text: str) needs { Machine } {
     if a.win.data_manager == 0 || a.win.data_device == 0 { return }
     let source = a.win.c.child(a.win.data_manager, 0, "wl_data_source", [.New])
+    a.sources.push(source)
     for m in TEXT_MIMES { a.win.c.send(source, 0, [.Text(m.clone())]) }
     a.win.c.send(a.win.data_device, 1, [.Obj(source), .Uint(a.serial)])
     // The old source is told it was replaced, and goes then.
@@ -813,7 +816,9 @@ priv fn App.event(mut a: App, e: WlEvent) needs { Machine } {
         a.data_device_event(e)
     } else if a.offer(t) is .Some(i) {
         if e.op == 0 { a.offers[i].mimes.push(e.text(0) ?? "") } else if e.op == 1 { a.offers[i].actions = e.uint(0) }
-    } else if e.op < 6 {
+    } else if a.sources.contains(t) {
+        // Only what we made as a source: a drag icon's surface and buffer have events too, and
+        // read as a source's they named a string of some terabytes to send.
         a.source_event(e)
     }
 }
@@ -847,6 +852,14 @@ priv fn App.data_device_event(mut a: App, e: WlEvent) needs { Machine } {
 }
 
 /// An event of something we offer: the clipboard or a drag.
+/// Ends a data source of ours.
+pub fn App.end_source(mut a: App, source: u64) needs { Machine } {
+    let keep: Vec<u64> = []
+    for s in a.sources { if s != source { keep.push(s) } }
+    a.sources = keep
+    a.win.c.end(source, 1)
+}
+
 priv fn App.source_event(mut a: App, e: WlEvent) needs { Machine } {
     if a.clipboard is .Some((source, text)) && source == e.target {
         if e.op == 1 {
@@ -854,7 +867,7 @@ priv fn App.source_event(mut a: App, e: WlEvent) needs { Machine } {
             a.write_to(fd, std.bytes.of_str(text))
         } else if e.op == 2 {
             a.clipboard = .None
-            a.win.c.end(e.target, 1)
+            a.end_source(e.target)
         }
         return
     }
