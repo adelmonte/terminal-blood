@@ -21,6 +21,8 @@ options=('!lto')
 prepare() {
   cd "$pkgname-$pkgver"
   export HOME="$srcdir/home"
+  # The lock only fits the compiler it was made with.
+  blood pkg update
   blood pkg fetch
 }
 
