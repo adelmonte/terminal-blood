@@ -1,6 +1,6 @@
 # terminal-blood
 
-A Wayland terminal in Blood: a port of [terminal](../terminal) (Rust), with the same config file
+A Wayland terminal in Blood: a port of [terminal](https://github.com/adelmonte/terminal) (Rust), with the same config file
 (`~/.config/terminal/config.toml`), options, shortcuts and `terminal @` remote control.
 
     blood check && blood lint && blood test --release
