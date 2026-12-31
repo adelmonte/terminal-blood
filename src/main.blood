@@ -93,7 +93,7 @@ pub fn parse_args(args: [str]) -> Invocation fails { Failure } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Sys, Wl, Xkb, Egl, Gl, Ft, Fc, std.Unsafe } {
+    provide { std.sys.Host, Sys, Wl, Xkb, Vk, Ft, Fc, std.Unsafe } {
         let args = std.os.args()
         if !args.is_empty() {
             match args[0] {

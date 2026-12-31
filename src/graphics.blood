@@ -111,7 +111,7 @@ priv fn pixels_of(img: vt.KittyImage) -> Option<Pixels> {
 priv fn serial_of(id: u32, img: vt.KittyImage) -> u64 { (id.to_u64() << 40) | (img.root_gen & 0xff_ffff_ffff) }
 
 /// Gives the renderer the images it lacks, and adds the ones still in use to `live`.
-pub fn Session.send_images(s: Session, id: u32, mut r: Renderer, mut live: Set<u64>) needs { Gl } {
+pub fn Session.send_images(s: Session, id: u32, mut r: Renderer, mut live: Set<u64>) needs { Vk, Sys, std.Unsafe } {
     for img in s.t.sink.kitty.images {
         let serial = serial_of(id, img)
         live.insert(serial)

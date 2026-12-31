@@ -1,77 +1,6 @@
-/// OpenGL ES 3 rendering through EGL: one instanced draw of rectangles and glyphs from an atlas.
+/// Vulkan rendering: instanced draws of rectangles and glyphs from an atlas.
 namespace terminal
 
-const VERTEX: str = """
-#version 300 es
-layout(location = 0) in vec4 a_rect;
-layout(location = 1) in vec4 a_uv;
-layout(location = 2) in vec4 a_color;
-layout(location = 3) in float a_kind;
-uniform vec2 u_viewport;
-out vec2 v_uv;
-out vec4 v_color;
-flat out int v_kind;
-void main() {
-    vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
-    vec2 pos = a_rect.xy + corner * a_rect.zw;
-    gl_Position = vec4(pos / u_viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
-    v_uv = mix(a_uv.xy, a_uv.zw, corner);
-    v_color = a_color;
-    v_kind = int(a_kind);
-}
-"""
-
-const FRAGMENT: str = """
-#version 300 es
-precision mediump float;
-in vec2 v_uv;
-in vec4 v_color;
-flat in int v_kind;
-uniform sampler2D u_atlas;
-out vec4 o;
-void main() {
-    if (v_kind == 0) {
-        o = vec4(v_color.rgb * v_color.a, v_color.a);
-    } else if (v_kind == 1) {
-        float a = texture(u_atlas, v_uv).a * v_color.a;
-        o = vec4(v_color.rgb * a, a);
-    } else {
-        o = texture(u_atlas, v_uv) * v_color.a;
-    }
-}
-"""
-
-/// The cursor trail: one filled quadrilateral.
-const TRAIL_VERTEX: str = """
-#version 300 es
-layout(location = 0) in vec2 a_pos;
-uniform vec2 u_viewport;
-void main() {
-    gl_Position = vec4(a_pos / u_viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
-}
-"""
-
-const TRAIL_FRAGMENT: str = """
-#version 300 es
-precision mediump float;
-uniform vec4 u_color;
-out vec4 o;
-void main() {
-    o = vec4(u_color.rgb * u_color.a, u_color.a);
-}
-"""
-
-const TEXTURE_2D: u32 = 0x0DE1
-const ARRAY_BUFFER: u32 = 0x8892
-const STREAM_DRAW: u32 = 0x88E0
-const RGBA: u32 = 0x1908
-const UNSIGNED_BYTE: u32 = 0x1401
-const FLOAT: u32 = 0x1406
-const SCISSOR_TEST: u32 = 0x0C11
-const NEAREST: i32 = 0x2600
-const LINEAR: i32 = 0x2601
-const REPEAT: i32 = 0x2901
-const CLAMP: i32 = 0x812F
 const QUAD_BYTES: u64 = 40
 
 /// How a quad is filled: with its color, its color through the atlas's alpha, or the texture.
@@ -199,6 +128,8 @@ pub fn Scrollbar.scroll_at(b: Scrollbar, y: f32) -> u64 {
     b.history - std.num.min(std.f32.round(at * b.history.to_f32()).to_u64(), b.history)
 }
 
+/// The atlas's side: it starts small and doubles when it fills up, as far as `ATLAS`.
+const ATLAS_START: u32 = 512
 const ATLAS: u32 = 2048
 
 @derive(Copy)
@@ -225,6 +156,7 @@ struct GlyphSlot {
 }
 
 struct Atlas {
+    side: u32
     x: u32 = 0
     y: u32 = 0
     row_h: u32 = 0
@@ -234,15 +166,15 @@ struct Atlas {
     others: Map<GlyphSlot, AtlasGlyph>
 }
 
-priv fn Atlas.new() -> Atlas { Atlas { ascii: Vec.filled(512, AtlasGlyph {}), others: Map.new() } }
+priv fn Atlas.new(side: u32) -> Atlas { Atlas { side, ascii: Vec.filled(512, AtlasGlyph {}), others: Map.new() } }
 
 priv fn Atlas.alloc(mut a: Atlas, w: u32, h: u32) -> Option<(u32, u32)> {
-    if a.x + w + 1 > ATLAS {
+    if a.x + w + 1 > a.side {
         a.x = 0
         a.y += a.row_h + 1
         a.row_h = 0
     }
-    if a.y + h + 1 > ATLAS || w + 1 > ATLAS {
+    if a.y + h + 1 > a.side || w + 1 > a.side {
         a.full = true
         return .None
     }
@@ -280,23 +212,52 @@ struct Built {
 }
 
 pub struct Renderer {
-    priv display: u64
-    priv context: u64
+    priv g: Gpu
+    /// The window's surface and what is shown on it; 0 without a window.
     priv surface: u64
-    priv program: u32
-    priv vao: u32
-    priv vbo: u32
-    priv texture: u32
-    priv viewport_at: i32
-    priv trail_program: u32
-    priv trail_vao: u32
-    priv trail_vbo: u32
-    priv trail_viewport_at: i32
-    priv trail_color_at: i32
+    priv swapchain: u64 = 0
+    priv format: u32
+    priv views: Vec<u64>
+    priv framebuffers: Vec<u64>
+    /// Without a window: what is drawn on, and where it is read back.
+    priv canvas: u64 = 0
+    priv readback: Buffer = Buffer {}
+    priv pass: u64
+    priv layout: u64
+    priv quads: u64
+    priv trail: u64
+    priv nearest: u64
+    priv tiled: u64
+    priv smooth: u64
+    /// Commands that fill images, which run before the ones that draw the frame.
+    priv uploads: u64
+    priv commands: u64
+    priv fence: u64
+    priv acquired: u64
+    priv drawn: u64
+    /// The command buffers are taking commands.
+    priv recording: bool = false
+    /// A frame is being drawn.
+    priv in_frame: bool = false
+    /// The last commands have not been waited for.
+    priv submitted: bool = false
+    priv image: u32 = 0
+    /// Quads and corners of the frame being drawn.
+    priv vertices: Buffer
+    priv used: u64 = 0
+    /// Pixels on their way to images.
+    priv staging: Vec<Buffer>
+    priv staged: u64 = 0
+    /// What the commands being recorded may still use, and what the submitted ones may.
+    priv dead_buffers: Vec<Buffer>
+    priv dead_textures: Vec<Texture>
+    priv dying_buffers: Vec<Buffer>
+    priv dying_textures: Vec<Texture>
     priv atlas: Atlas
-    priv background: Option<(u32, u32, u32)>
+    priv texture: Texture
+    priv background: Option<(Texture, u32, u32)>
     /// Image textures by serial.
-    priv textures: Map<u64, u32>
+    priv textures: Map<u64, Texture>
     priv bg: Vec<Quad>
     priv fg: Vec<Quad>
     priv built: Vec<Built>
@@ -306,92 +267,76 @@ pub struct Renderer {
 
 pub struct RenderError { pub message: str }
 
-priv fn egl_fail(what: str) -> RenderError needs { Egl } { RenderError { message: "$what: EGL error ${Egl.get_error()}" } }
-
-/// How to get a drawing surface: a window's `wl_egl_window`, or none for tests.
+/// Where to draw: on a window's `wl_surface`, or on nothing that is shown, for tests.
 @derive(Copy)
 pub enum Target {
     Window { display: u64, window: u64 },
     Offscreen,
 }
 
-pub fn Renderer.open(target: Target, width: u32, height: u32) -> Renderer needs { Egl, Gl } fails { RenderError } {
-    let display = match target {
-        .Window { display: d, .. } => Egl.get_display(d),
-        // EGL_PLATFORM_SURFACELESS_MESA
-        .Offscreen => Egl.get_platform_display(0x31DD, 0, 0),
-    }
-    if display == 0 { fail RenderError { message: "no EGL display" } }
-    if Egl.initialize(display, 0, 0) == 0 { fail egl_fail("eglInitialize") }
-    if Egl.bind_api(0x30A0) == 0 { fail egl_fail("eglBindAPI") }
-    // Eight bits per channel, a window or pbuffer surface, OpenGL ES 3.
-    let kind: i32 = if target is .Offscreen { 1 } else { 4 }
-    let attrs: [i32; 13] = [0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3033, kind, 0x3040, 0x40, 0x3038]
-    let config: [u64; 1] = [0]
-    let count: [i32; 1] = [0]
-    if Egl.choose_config(display, attrs, mut config, 1, mut count) == 0 || count[0] < 1 {
-        fail RenderError { message: "no EGL config with alpha and GLES 3" }
-    }
-    let context = Egl.create_context(display, config[0], 0, [0x3098, 3, 0x3038])
-    if context == 0 { fail egl_fail("eglCreateContext") }
-    let surface = match target {
-        .Window { window, .. } => Egl.create_window_surface(display, config[0], window, 0),
-        .Offscreen => Egl.create_pbuffer_surface(display, config[0], [0x3057, width.to_i32(), 0x3056, height.to_i32(), 0x3038]),
-    }
-    if surface == 0 { fail egl_fail("creating the EGL surface") }
-    if Egl.make_current(display, surface, surface, context) == 0 { fail egl_fail("eglMakeCurrent") }
-    // Frame callbacks pace drawing; don't block in eglSwapBuffers.
-    Egl.swap_interval(display, 0)
+pub fn Renderer.open(target: Target, width: u32, height: u32) -> Renderer needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let (g, surface) = Gpu.open(target)?
+    let format = if surface == 0 { FORMAT_RGBA } else { surface_format(g, surface) }
+    let pass = g.pass(format, if surface == 0 { COPY_FROM } else { PRESENTED })?
+    let layout = g.pipeline_layout()?
+    let quads = g.pipeline(pass, layout, QUAD_VERTEX, QUAD_FRAGMENT, true)?
+    let trail = g.pipeline(pass, layout, TRAIL_VERTEX, TRAIL_FRAGMENT, false)?
+    let nearest = g.sampler(NEAREST, CLAMP)?
+    let tiled = g.sampler(NEAREST, REPEAT)?
+    let smooth = g.sampler(LINEAR, CLAMP)?
 
-    let program = build_program(VERTEX, FRAGMENT)?
-    Gl.use_program(program)
-    let viewport_at = Gl.uniform_location(program, c"u_viewport")
-    Gl.uniform1i(Gl.uniform_location(program, c"u_atlas"), 0)
-    let vao = one_name(.VertexArray)
-    Gl.bind_vertex_array(vao)
-    let vbo = one_name(.Buffer)
-    Gl.bind_buffer(ARRAY_BUFFER, vbo)
-    let stride = QUAD_BYTES.to_i32()
-    Gl.vertex_attrib(0, 4, FLOAT, 0, stride, 0)
-    Gl.vertex_attrib(1, 4, FLOAT, 0, stride, 16)
-    Gl.vertex_attrib(2, 4, UNSIGNED_BYTE, 1, stride, 32)
-    Gl.vertex_attrib(3, 1, FLOAT, 0, stride, 36)
-    for i in 0..4 {
-        let at = i.to_u32()
-        Gl.enable_vertex_attrib(at)
-        Gl.vertex_attrib_divisor(at, 1)
-    }
-    let texture = one_name(.Texture)
-    Gl.bind_texture(TEXTURE_2D, texture)
-    let side = ATLAS.to_i32()
-    Gl.tex_empty(TEXTURE_2D, 0, 0x8058, side, side, 0, RGBA, UNSIGNED_BYTE, 0)
-    texture_mode(NEAREST, CLAMP)
-    // Premultiplied blending.
-    Gl.enable(0x0BE2)
-    Gl.blend_func(1, 0x0303)
+    let m = Scratch.new()
+    let out: [u64; 2] = [0, 0]
+    let pool = m.rec(24)
+    w32(pool, 39)
+    w32(pool + 16, 2)
+    w32(pool + 20, g.family)
+    must(Vk.create_command_pool(g.device, pool, 0, mut out), "vkCreateCommandPool")?
+    let buffers = m.rec(32)
+    w32(buffers, 40)
+    w64(buffers + 16, out[0])
+    w32(buffers + 28, 2)
+    must(Vk.allocate_commands(g.device, buffers, mut out), "vkAllocateCommandBuffers")?
+    let (uploads, commands) = (out[0], out[1])
+    let fence = m.rec(24)
+    w32(fence, 8)
+    must(Vk.create_fence(g.device, fence, 0, mut out), "vkCreateFence")?
+    let fence = out[0]
+    let semaphore = m.rec(24)
+    w32(semaphore, 9)
+    must(Vk.create_semaphore(g.device, semaphore, 0, mut out), "vkCreateSemaphore")?
+    let acquired = out[0]
+    must(Vk.create_semaphore(g.device, semaphore, 0, mut out), "vkCreateSemaphore")?
+    let drawn = out[0]
+    m.free()
 
-    let trail_program = build_program(TRAIL_VERTEX, TRAIL_FRAGMENT)?
-    let trail_vao = one_name(.VertexArray)
-    Gl.bind_vertex_array(trail_vao)
-    let trail_vbo = one_name(.Buffer)
-    Gl.bind_buffer(ARRAY_BUFFER, trail_vbo)
-    Gl.enable_vertex_attrib(0)
-    Gl.vertex_attrib(0, 2, FLOAT, 0, 8, 0)
-    Renderer {
-        display,
-        context,
+    let vertices = g.buffer(256 << 10, BUFFER_VERTICES)?
+    let r = Renderer {
+        g,
         surface,
-        program,
-        vao,
-        vbo,
-        texture,
-        viewport_at,
-        trail_program,
-        trail_vao,
-        trail_vbo,
-        trail_viewport_at: Gl.uniform_location(trail_program, c"u_viewport"),
-        trail_color_at: Gl.uniform_location(trail_program, c"u_color"),
-        atlas: Atlas.new(),
+        format,
+        views: [],
+        framebuffers: [],
+        pass,
+        layout,
+        quads,
+        trail,
+        nearest,
+        tiled,
+        smooth,
+        uploads,
+        commands,
+        fence,
+        acquired,
+        drawn,
+        vertices,
+        staging: [],
+        dead_buffers: [],
+        dead_textures: [],
+        dying_buffers: [],
+        dying_textures: [],
+        atlas: Atlas.new(ATLAS_START),
+        texture: Texture {},
         background: .None,
         textures: Map.new(),
         bg: [],
@@ -400,104 +345,286 @@ pub fn Renderer.open(target: Target, width: u32, height: u32) -> Renderer needs 
         width,
         height,
     }
+    r.texture = r.new_texture(ATLAS_START, ATLAS_START, r.nearest)
+    // A window's images are made for its first frame, when its size is settled.
+    if surface == 0 { r.retarget()? }
+    r
 }
 
-@derive(Copy)
-enum Named { VertexArray, Buffer, Texture }
-
-priv fn one_name(kind: Named) -> u32 needs { Gl } {
-    let out: [u32; 1] = [0]
-    match kind {
-        .VertexArray => Gl.gen_vertex_arrays(1, mut out),
-        .Buffer => Gl.gen_buffers(1, mut out),
-        .Texture => Gl.gen_textures(1, mut out),
+/// The format to draw a surface in: eight bits a channel, not converted from sRGB.
+priv fn surface_format(g: Gpu, surface: u64) -> u32 needs { Vk, Sys, std.Unsafe } {
+    let n: [u32; 1] = [0]
+    let _ = Vk.surface_formats(g.physical, surface, mut n, 0)
+    let list = Sys.calloc(std.num.max(n[0].to_u64(), 1), 8)
+    let _ = Vk.surface_formats(g.physical, surface, mut n, list)
+    let found = if n[0] > 0 { peek<u32>(list) } else { FORMAT_BGRA }
+    for want in [FORMAT_RGBA, FORMAT_BGRA] {
+        for i in 0..n[0].to_u64() { if peek<u32>(list + i * 8) == want { found = want } }
     }
-    out[0]
+    Sys.free(list)
+    found
 }
 
-priv fn build_program(vertex: str, fragment: str) -> u32 needs { Gl } fails { RenderError } {
-    let program = Gl.create_program()
-    let ok: [i32; 1] = [0]
-    let parts: [(u32, str); 2] = [(0x8B31, vertex.clone()), (0x8B30, fragment.clone())]
-    for part in parts {
-        let shader = Gl.create_shader(part.0)
-        provide { std.mem.Arena } {
-            let text = std.ffi.CStr.from_str(part.1) catch { _ => fail RenderError { message: "a shader has a zero byte" } }
-            Gl.shader_source(shader, 1, [text.as_ptr()], 0)
-        }
-        Gl.compile_shader(shader)
-        Gl.shader_iv(shader, 0x8B81, mut ok)
-        if ok[0] == 0 {
-            let log: Vec<u8> = Vec.zeroed_u8(1024)
-            Gl.shader_log(shader, 1024, 0, mut log)
-            fail RenderError { message: "shader: ${std.text.from_utf8_lossy(log)}" }
-        }
-        Gl.attach_shader(program, shader)
+/// Makes what is drawn on, at the renderer's size: the window's images, or one of our own.
+priv fn Renderer.retarget(mut r: Renderer) needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    r.collect()
+    let _ = Vk.wait_idle(r.g.device)
+    for f in r.framebuffers { Vk.destroy_framebuffer(r.g.device, f, 0) }
+    for v in r.views { Vk.destroy_view(r.g.device, v, 0) }
+    r.framebuffers.clear()
+    r.views.clear()
+    let m = Scratch.new()
+    let out: [u64; 1] = [0]
+    if r.surface == 0 {
+        if r.canvas != 0 { Vk.destroy_image(r.g.device, r.canvas, 0) }
+        r.g.drop_buffer(r.readback)
+        let (image, _) = r.g.image(r.width, r.height, FORMAT_RGBA, 16 | 1)?
+        r.canvas = image
+        r.readback = r.g.buffer(r.width.to_u64() * r.height.to_u64() * 4, BUFFER_COPY_TO)?
+        let view = r.g.view(image, FORMAT_RGBA)?
+        r.views.push(view)
+        r.framebuffers.push(r.g.framebuffer(r.pass, view, r.width, r.height)?)
+        m.free()
+        return
     }
-    Gl.link_program(program)
-    Gl.program_iv(program, 0x8B82, mut ok)
-    if ok[0] == 0 { fail RenderError { message: "the shader program doesn't link" } }
-    program
+    let can = m.rec(52)
+    must(Vk.surface_capabilities(r.g.physical, r.surface, can), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?
+    let count = peek<u32>(can)
+    let most = peek<u32>(can + 4)
+    if most > 0 && count > most { count = most }
+    // Transparent where we draw nothing, if the compositor can blend that.
+    let alphas = peek<u32>(can + 44)
+    let alpha: u32 = if alphas & 2 != 0 { 2 } else if alphas & 8 != 0 { 8 } else { 1 }
+    // Frame callbacks pace drawing, so presenting must not wait for the screen.
+    let n: [u32; 1] = [0]
+    let _ = Vk.present_modes(r.g.physical, r.surface, mut n, 0)
+    let modes = m.rec(n[0].to_u64() * 4)
+    let _ = Vk.present_modes(r.g.physical, r.surface, mut n, modes)
+    let mode: u32 = 2
+    for i in 0..n[0].to_u64() { if peek<u32>(modes + i * 4) == 0 { mode = 0 } }
+    for i in 0..n[0].to_u64() { if peek<u32>(modes + i * 4) == 1 { mode = 1 } }
+    let old = r.swapchain
+    let info = m.rec(104)
+    w32(info, 1000001000)
+    w64(info + 24, r.surface)
+    w32(info + 32, count)
+    w32(info + 36, r.format)
+    w32(info + 44, std.num.clamp(r.width, peek<u32>(can + 16), peek<u32>(can + 24)))
+    w32(info + 48, std.num.clamp(r.height, peek<u32>(can + 20), peek<u32>(can + 28)))
+    w32(info + 52, 1)
+    w32(info + 56, 16)
+    w32(info + 80, peek<u32>(can + 40))
+    w32(info + 84, alpha)
+    w32(info + 88, mode)
+    w64(info + 96, old)
+    let code = Vk.create_swapchain(r.g.device, info, 0, mut out)
+    if old != 0 { Vk.destroy_swapchain(r.g.device, old, 0) }
+    r.swapchain = if code < 0 { 0 } else { out[0] }
+    must(code, "vkCreateSwapchainKHR")?
+    let _ = Vk.swapchain_images(r.g.device, r.swapchain, mut n, 0)
+    let images = m.rec(n[0].to_u64() * 8)
+    let _ = Vk.swapchain_images(r.g.device, r.swapchain, mut n, images)
+    for i in 0..n[0].to_u64() {
+        let view = r.g.view(peek<u64>(images + i * 8), r.format)?
+        r.views.push(view)
+        r.framebuffers.push(r.g.framebuffer(r.pass, view, r.width, r.height)?)
+    }
+    m.free()
 }
 
-priv fn texture_mode(filter: i32, wrap: i32) needs { Gl } {
-    Gl.tex_parameter(TEXTURE_2D, 0x2801, filter)
-    Gl.tex_parameter(TEXTURE_2D, 0x2800, filter)
-    Gl.tex_parameter(TEXTURE_2D, 0x2802, wrap)
-    Gl.tex_parameter(TEXTURE_2D, 0x2803, wrap)
+/// Waits for the commands sent last, and frees what only they used.
+priv fn Renderer.collect(mut r: Renderer) needs { Vk } {
+    if r.submitted {
+        let _ = Vk.wait_fences(r.g.device, 1, [r.fence], 1, std.u64.MAX)
+        let _ = Vk.reset_fences(r.g.device, 1, [r.fence])
+        r.submitted = false
+    }
+    for b in r.dying_buffers { r.g.drop_buffer(b) }
+    for t in r.dying_textures { r.g.drop_texture(t) }
+    r.dying_buffers.clear()
+    r.dying_textures.clear()
 }
 
-/// A new texture holding premultiplied RGBA.
-priv fn upload(w: u32, h: u32, data: [u8], filter: i32, wrap: i32) -> u32 needs { Gl } {
-    let t = one_name(.Texture)
-    Gl.bind_texture(TEXTURE_2D, t)
-    Gl.pixel_store(0x0CF5, 1)
-    Gl.tex_image(TEXTURE_2D, 0, 0x8058, w.to_i32(), h.to_i32(), 0, RGBA, UNSIGNED_BYTE, data)
-    texture_mode(filter, wrap)
+/// Frees what the last frame used, if the graphics card is done with it.
+pub fn Renderer.settle(mut r: Renderer) needs { Vk } {
+    if r.submitted && Vk.fence_status(r.g.device, r.fence) == 0 { r.collect() }
+}
+
+/// Makes the command buffers take commands.
+priv fn Renderer.record(mut r: Renderer) needs { Vk, Sys, std.Unsafe } {
+    if r.recording { return }
+    r.collect()
+    let info = Sys.calloc(1, 32)
+    w32(info, 42)
+    w32(info + 16, 1)
+    let _ = Vk.begin(r.uploads, info)
+    let _ = Vk.begin(r.commands, info)
+    Sys.free(info)
+    r.used = 0
+    r.recording = true
+}
+
+/// Sends the recorded commands. `shown`: with the window's image, which is then presented.
+priv fn Renderer.submit(mut r: Renderer, shown: bool) -> bool needs { Vk, Sys, std.Unsafe } {
+    let _ = Vk.end(r.uploads)
+    let _ = Vk.end(r.commands)
+    let m = Scratch.new()
+    let both = m.rec(16)
+    w64(both, r.uploads)
+    w64(both + 8, r.commands)
+    let info = m.rec(72)
+    w32(info, 4)
+    w32(info + 40, 2)
+    w64(info + 48, both)
+    if shown {
+        // Nothing runs before the image is ours.
+        let stage = m.rec(4)
+        w32(stage, 0x10000)
+        w32(info + 16, 1)
+        w64(info + 24, m.word(r.acquired))
+        w64(info + 32, stage)
+        w32(info + 56, 1)
+        w64(info + 64, m.word(r.drawn))
+    }
+    let sent = Vk.submit(r.g.queue, 1, info, r.fence) >= 0
+    r.submitted = sent
+    r.recording = false
+    r.in_frame = false
+    for b in std.mem.take(mut r.dead_buffers) { r.dying_buffers.push(b) }
+    for b in std.mem.take(mut r.staging) { r.dying_buffers.push(b) }
+    for t in std.mem.take(mut r.dead_textures) { r.dying_textures.push(t) }
+    r.staged = 0
+    let presented = false
+    if sent && shown {
+        let index = m.rec(4)
+        w32(index, r.image)
+        let present = m.rec(64)
+        w32(present, 1000001001)
+        w32(present + 16, 1)
+        w64(present + 24, m.word(r.drawn))
+        w32(present + 32, 1)
+        w64(present + 40, m.word(r.swapchain))
+        w64(present + 48, index)
+        presented = Vk.present(r.g.queue, present) >= 0
+    }
+    m.free()
+    presented
+}
+
+/// Room for `n` bytes of vertices: where they go in `vertices`.
+priv fn Renderer.room(mut r: Renderer, n: u64) -> Option<u64> needs { Vk, Sys, std.Unsafe } {
+    let at = (r.used + 7) / 8 * 8
+    if at + n > r.vertices.size {
+        // Draws already recorded keep the buffer they were given.
+        let larger = r.g.buffer(std.num.max(r.vertices.size * 2, n), BUFFER_VERTICES) catch { RenderError { .. } => return .None }
+        r.dead_buffers.push(r.vertices)
+        r.vertices = larger
+        at = 0
+    }
+    r.used = at + n
+    .Some(at)
+}
+
+/// A new image to draw from, or one that draws nothing if it can't be made.
+priv fn Renderer.new_texture(mut r: Renderer, w: u32, h: u32, sampler: u64) -> Texture needs { Vk, Sys, std.Unsafe } {
+    let t = r.g.texture(w, h, sampler) catch { RenderError { .. } => return Texture {} }
+    r.record()
+    move_layout(r.uploads, t.image, UNDEFINED, SAMPLED)
     t
 }
 
-pub fn Renderer.close(mut r: Renderer) needs { Egl } {
-    Egl.make_current(r.display, 0, 0, 0)
-    Egl.destroy_surface(r.display, r.surface)
-    let _ = Egl.destroy_context(r.display, r.context)
+/// Frees an image once nothing drawn can still be using it.
+priv fn Renderer.retire(mut r: Renderer, t: Texture) {
+    if t.image != 0 { r.dead_textures.push(t) }
 }
 
-/// The window's size changed (its `wl_egl_window` is resized separately).
-pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) {
+/// Fills part of an image with premultiplied RGBA.
+priv fn Renderer.fill(mut r: Renderer, t: Texture, x: u32, y: u32, w: u32, h: u32, data: [u8]) needs { Vk, Sys, std.Unsafe } {
+    let n = w.to_u64() * h.to_u64() * 4
+    if t.set == 0 || n == 0 || data.len() < n { return }
+    r.record()
+    let at = (r.staged + 3) / 4 * 4
+    if r.staging.is_empty() || at + n > r.staging[r.staging.len() - 1].size {
+        let more = r.g.buffer(std.num.max(n, 64 << 10), BUFFER_COPY_FROM) catch { RenderError { .. } => return }
+        r.staging.push(more)
+        at = 0
+    }
+    let from = r.staging[r.staging.len() - 1]
+    let _ = Sys.copy_in(from.at + at, data, n)
+    r.staged = at + n
+    let part = copy_region(at, x, y, w, h)
+    move_layout(r.uploads, t.image, SAMPLED, COPY_TO)
+    Vk.copy_to_image(r.uploads, from.buffer, t.image, COPY_TO, 1, part)
+    move_layout(r.uploads, t.image, COPY_TO, SAMPLED)
+    Sys.free(part)
+}
+
+/// A new image holding premultiplied RGBA.
+priv fn Renderer.upload(mut r: Renderer, w: u32, h: u32, data: [u8], sampler: u64) -> Texture needs { Vk, Sys, std.Unsafe } {
+    let t = r.new_texture(w, h, sampler)
+    r.fill(t, 0, 0, w, h, data)
+    t
+}
+
+pub fn Renderer.close(mut r: Renderer) needs { Vk } {
+    r.collect()
+    let _ = Vk.wait_idle(r.g.device)
+    if r.swapchain != 0 { Vk.destroy_swapchain(r.g.device, r.swapchain, 0) }
+    r.swapchain = 0
+}
+
+/// The window's size changed.
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { Vk, Sys, std.Unsafe } {
     if r.width == width && r.height == height { return }
     r.built.clear()
     r.width = width
     r.height = height
+    if r.surface != 0 && r.swapchain == 0 { return }
+    // If it fails, the next frame tries again.
+    r.retarget() catch { RenderError { .. } => r.built.clear() }
 }
 
 /// Sets the image tiled under the text.
-pub fn Renderer.set_background(mut r: Renderer, w: u32, h: u32, data: [u8]) needs { Gl } {
-    if r.background is .Some(old) { Gl.delete_textures(1, [old.0]) }
-    r.background = .Some((upload(w, h, data, NEAREST, REPEAT), w, h))
+pub fn Renderer.set_background(mut r: Renderer, w: u32, h: u32, data: [u8]) needs { Vk, Sys, std.Unsafe } {
+    if r.background is .Some(old) { r.retire(old.0) }
+    r.background = .Some((r.upload(w, h, data, r.tiled), w, h))
 }
 
 pub fn Renderer.has_image(r: Renderer, serial: u64) -> bool { r.textures.contains(serial) }
 
-pub fn Renderer.add_image(mut r: Renderer, serial: u64, w: u32, h: u32, data: [u8]) needs { Gl } {
-    if r.textures.lookup(serial) is .Some(old) { Gl.delete_textures(1, [old]) }
-    r.textures.insert(serial, upload(w, h, data, LINEAR, CLAMP))
+pub fn Renderer.add_image(mut r: Renderer, serial: u64, w: u32, h: u32, data: [u8]) needs { Vk, Sys, std.Unsafe } {
+    if r.textures.lookup(serial) is .Some(old) { r.retire(old) }
+    let t = r.upload(w, h, data, r.smooth)
+    r.textures.insert(serial, t)
 }
 
 /// Drops the textures of images not in `live`.
-pub fn Renderer.keep_images(mut r: Renderer, live: Set<u64>) needs { Gl } {
+pub fn Renderer.keep_images(mut r: Renderer, live: Set<u64>) {
     let gone: Vec<u64> = []
     for serial in r.textures.keys_view() {
         if !live.contains(serial) { gone.push(serial) }
     }
     for serial in gone {
-        if r.textures.remove(serial) is .Some(old) { Gl.delete_textures(1, [old]) }
+        if r.textures.remove(serial) is .Some(old) { r.retire(old) }
     }
 }
 
 /// Forgets rasterized glyphs (after a font size change).
-pub fn Renderer.clear_glyphs(mut r: Renderer) {
-    r.atlas = Atlas.new()
+pub fn Renderer.clear_glyphs(mut r: Renderer) needs { Vk, Sys, std.Unsafe } { r.reset_atlas(r.atlas.side) }
+
+/// Makes room in a full atlas: a larger one while there may be one, and no glyphs in it.
+priv fn Renderer.grow_atlas(mut r: Renderer) needs { Vk, Sys, std.Unsafe } {
+    r.reset_atlas(if r.atlas.side < ATLAS { r.atlas.side * 2 } else { r.atlas.side })
+}
+
+priv fn Renderer.reset_atlas(mut r: Renderer, side: u32) needs { Vk, Sys, std.Unsafe } {
+    // What this frame has drawn already keeps the atlas it was drawn from.
+    if side != r.atlas.side || r.in_frame {
+        let t = r.new_texture(side, side, r.nearest)
+        r.retire(r.texture)
+        r.texture = t
+    }
+    r.atlas = Atlas.new(side)
     r.built.clear()
 }
 
@@ -520,16 +647,12 @@ pub fn pack(c: vt.Rgb, a: u8) -> u32 {
 }
 
 /// Rasterizes a glyph into the atlas.
-priv fn Renderer.load_glyph(mut r: Renderer, mut fonts: Fonts, slot: GlyphSlot, scale: f32) -> AtlasGlyph needs { Gl, Ft, Fc, std.Unsafe } {
+priv fn Renderer.load_glyph(mut r: Renderer, mut fonts: Fonts, slot: GlyphSlot, scale: f32) -> AtlasGlyph needs { Vk, Sys, Ft, Fc, std.Unsafe } {
     let nothing = AtlasGlyph { known: true }
     let .Some(key) = fonts.glyph(slot.c, slot.how & 3) else { return nothing }
     let .Some(img) = fonts.rasterize(key, slot.how >> 2, scale) else { return nothing }
     let .Some(at) = r.atlas.alloc(img.width, img.height) else { return AtlasGlyph {} }
-    Gl.bind_texture(TEXTURE_2D, r.texture)
-    Gl.pixel_store(0x0CF5, 1)
-    Gl.tex_sub_image(
-        TEXTURE_2D, 0, at.0.to_i32(), at.1.to_i32(), img.width.to_i32(), img.height.to_i32(), RGBA, UNSIGNED_BYTE, img.data,
-    )
+    r.fill(r.texture, at.0, at.1, img.width, img.height, img.data)
     AtlasGlyph {
         known: true, ink: true, color: img.color, x: at.0, y: at.1, w: img.width, h: img.height, left: img.left, top: img.top,
     }
@@ -539,7 +662,7 @@ priv fn Renderer.load_glyph(mut r: Renderer, mut fonts: Fonts, slot: GlyphSlot, 
 priv fn Renderer.push_glyph(
     mut r: Renderer, mut fonts: Fonts, mut out: Vec<Quad>, c: u32, style: u32, cells: u32, scale: f32, x: f32, y: f32,
     color: u32,
-) needs { Gl, Ft, Fc, std.Unsafe } {
+) needs { Vk, Sys, Ft, Fc, std.Unsafe } {
     let quick = c < 128 && scale == 1.0 && cells == 1
     let at = (style * 128 + (c & 127)).to_u64()
     let slot = GlyphSlot { c, how: style | cells << 2, scale: (scale * 65536.0).to_u32() }
@@ -551,7 +674,7 @@ priv fn Renderer.push_glyph(
         }
     }
     if !g.ink { return }
-    let s = ATLAS.to_f32()
+    let s = r.atlas.side.to_f32()
     out.push(Quad {
         x: x + g.left.to_f32(),
         y: y - g.top.to_f32(),
@@ -566,62 +689,125 @@ priv fn Renderer.push_glyph(
     })
 }
 
-priv fn draw_quads(quads: [Quad], texture: u32) needs { Gl } {
-    if quads.is_empty() { return }
-    Gl.buffer_quads(ARRAY_BUFFER, quads.len() * QUAD_BYTES, quads, STREAM_DRAW)
-    Gl.bind_texture(TEXTURE_2D, texture)
-    Gl.draw_instanced(5, 0, 4, quads.len().to_i32())
+priv fn Renderer.draw_quads(mut r: Renderer, quads: [Quad], t: Texture) needs { Vk, Sys, std.Unsafe } {
+    if quads.is_empty() || !r.in_frame || t.set == 0 { return }
+    let n = quads.len() * QUAD_BYTES
+    let .Some(at) = r.room(n) else { return }
+    let _ = Sys.copy_quads(r.vertices.at + at, quads, n)
+    Vk.bind_sets(r.commands, 0, r.layout, 0, 1, [t.set], 0, 0)
+    Vk.bind_vertices(r.commands, 0, 1, [r.vertices.buffer], [at])
+    Vk.draw(r.commands, 4, quads.len().to_u32(), 0, 0)
 }
 
-priv fn Renderer.draw_corners(r: Renderer, c: Corners, color: vt.Rgb) needs { Gl } {
-    Gl.use_program(r.trail_program)
-    Gl.uniform2f(r.trail_viewport_at, r.width.to_f32(), r.height.to_f32())
-    Gl.uniform4f(r.trail_color_at, color.r.to_f32() / 255.0, color.g.to_f32() / 255.0, color.b.to_f32() / 255.0, 1.0)
-    Gl.bind_vertex_array(r.trail_vao)
-    Gl.bind_buffer(ARRAY_BUFFER, r.trail_vbo)
+/// Gives the shaders the viewport's size, and a color for the cursor trail.
+priv fn Renderer.push(r: Renderer, color: vt.Rgb) needs { Vk } {
+    let c: [f32; 8] = [
+        r.width.to_f32(), r.height.to_f32(), 0.0, 0.0, color.r.to_f32() / 255.0, color.g.to_f32() / 255.0, color.b.to_f32() / 255.0, 1.0,
+    ]
+    Vk.push(r.commands, r.layout, BOTH_STAGES, 0, PUSHED, c)
+}
+
+priv fn Renderer.draw_corners(mut r: Renderer, c: Corners, color: vt.Rgb) needs { Vk, Sys, std.Unsafe } {
+    if !r.in_frame { return }
+    let .Some(at) = r.room(32) else { return }
     // Strip order: top left, top right, bottom left, bottom right.
-    Gl.buffer_floats(ARRAY_BUFFER, 32, [c.a.x, c.a.y, c.b.x, c.b.y, c.d.x, c.d.y, c.c.x, c.c.y], STREAM_DRAW)
-    Gl.draw_arrays(5, 0, 4)
-    Gl.use_program(r.program)
-    Gl.bind_vertex_array(r.vao)
-    Gl.bind_buffer(ARRAY_BUFFER, r.vbo)
+    let _ = Sys.copy_floats(r.vertices.at + at, [c.a.x, c.a.y, c.b.x, c.b.y, c.d.x, c.d.y, c.c.x, c.c.y], 32)
+    Vk.bind_pipeline(r.commands, 0, r.trail)
+    r.push(color)
+    Vk.bind_vertices(r.commands, 0, 1, [r.vertices.buffer], [at])
+    Vk.draw(r.commands, 4, 1, 0, 0)
+    Vk.bind_pipeline(r.commands, 0, r.quads)
+}
+
+/// Draws only inside a rectangle, given from the top left.
+priv fn Renderer.clip(r: Renderer, x: i32, y: i32, w: i32, h: i32) needs { Vk } {
+    if !r.in_frame { return }
+    let (x0, y0) = (std.num.max(x, 0), std.num.max(y, 0))
+    Vk.set_scissor(r.commands, 0, 1, [x0, y0, std.num.max(x + w - x0, 0), std.num.max(y + h - y0, 0)])
 }
 
 /// Starts a frame: clears to the background color and tiles the background image.
-pub fn Renderer.begin(r: Renderer, bg: vt.Rgb, opacity: f32) needs { Gl } {
+pub fn Renderer.begin(mut r: Renderer, bg: vt.Rgb, opacity: f32) needs { Vk, Sys, std.Unsafe } {
     let a = fclamp(opacity, 0.0, 1.0)
     let (w, h) = (r.width.to_f32(), r.height.to_f32())
-    Gl.viewport(0, 0, r.width.to_i32(), r.height.to_i32())
-    Gl.clear_color(bg.r.to_f32() / 255.0 * a, bg.g.to_f32() / 255.0 * a, bg.b.to_f32() / 255.0 * a, a)
-    Gl.clear(0x4000)
-    Gl.use_program(r.program)
-    Gl.uniform2f(r.viewport_at, w, h)
-    Gl.bind_vertex_array(r.vao)
-    Gl.bind_buffer(ARRAY_BUFFER, r.vbo)
-    Gl.active_texture(0x84C0)
+    r.record()
+    r.in_frame = false
+    r.image = 0
+    if r.surface != 0 {
+        if r.swapchain == 0 { r.retarget() catch { RenderError { .. } => return } }
+        let index: [u32; 1] = [0]
+        let code = Vk.acquire(r.g.device, r.swapchain, 100_000_000, r.acquired, 0, mut index)
+        if code == OUT_OF_DATE {
+            r.retarget() catch { RenderError { .. } => return }
+            code = Vk.acquire(r.g.device, r.swapchain, 100_000_000, r.acquired, 0, mut index)
+        }
+        if code < 0 || code == TIMEOUT || code == NOT_READY { return }
+        r.image = index[0]
+    }
+    if r.image.to_u64() >= r.framebuffers.len() { return }
+    let m = Scratch.new()
+    let clear = m.rec(16)
+    wf(clear, bg.r.to_f32() / 255.0 * a)
+    wf(clear + 4, bg.g.to_f32() / 255.0 * a)
+    wf(clear + 8, bg.b.to_f32() / 255.0 * a)
+    wf(clear + 12, a)
+    let info = m.rec(64)
+    w32(info, 43)
+    w64(info + 16, r.pass)
+    w64(info + 24, r.framebuffers[r.image.to_u64()])
+    w32(info + 40, r.width)
+    w32(info + 44, r.height)
+    w32(info + 48, 1)
+    w64(info + 56, clear)
+    Vk.begin_pass(r.commands, info, 0)
+    m.free()
+    r.in_frame = true
+    Vk.set_viewport(r.commands, 0, 1, [0.0, 0.0, w, h, 0.0, 1.0])
+    r.clip(0, 0, r.width.to_i32(), r.height.to_i32())
+    Vk.bind_pipeline(r.commands, 0, r.quads)
+    r.push(bg)
     if r.background is .Some(b) {
-        draw_quads([Quad { x: 0.0, y: 0.0, w, h, u1: w / b.1.to_f32(), v1: h / b.2.to_f32(), kind: COLOR }], b.0)
+        r.draw_quads([Quad { x: 0.0, y: 0.0, w, h, u1: w / b.1.to_f32(), v1: h / b.2.to_f32(), kind: COLOR }], b.0)
     }
 }
 
-/// Presents the frame. The caller requests the frame callback before this commits.
-pub fn Renderer.finish(r: Renderer) needs { Egl } { let _ = Egl.swap_buffers(r.display, r.surface) }
+/// Presents the frame; false if there was none to present. The caller requests the frame callback
+/// before this commits.
+pub fn Renderer.finish(mut r: Renderer) -> bool needs { Vk, Sys, std.Unsafe } {
+    if !r.recording { return false }
+    let shown = r.in_frame
+    if shown { Vk.end_pass(r.commands) }
+    let presented = r.submit(shown && r.surface != 0)
+    if r.surface == 0 { shown } else { presented }
+}
 
-/// Reads the frame back as RGBA, bottom row first.
-pub fn Renderer.read_back(r: Renderer) -> Vec<u8> needs { Gl } {
-    let out: Vec<u8> = Vec.zeroed_u8(r.width.to_u64() * r.height.to_u64() * 4)
-    Gl.read_pixels(0, 0, r.width.to_i32(), r.height.to_i32(), RGBA, UNSIGNED_BYTE, mut out)
-    out
+/// Reads the frame being drawn back as RGBA, bottom row first. Only without a window.
+pub fn Renderer.read_back(mut r: Renderer) -> Vec<u8> needs { Vk, Sys, std.Unsafe } {
+    let (w, h) = (r.width.to_u64(), r.height.to_u64())
+    if r.surface != 0 || !r.in_frame { return Vec.zeroed_u8(w * h * 4) }
+    Vk.end_pass(r.commands)
+    let part = copy_region(0, 0, 0, r.width, r.height)
+    Vk.copy_to_buffer(r.commands, r.canvas, COPY_FROM, r.readback.buffer, 1, part)
+    Sys.free(part)
+    let _ = r.submit(false)
+    r.collect()
+    let top_first = c_bytes(r.readback.at, w * h * 4)
+    let out = std.bytes.Bytes.with_capacity(w * h * 4)
+    for y in 0..h {
+        let row = (h - 1 - y) * w * 4
+        out.push_bytes(top_first[row..row + w * 4])
+    }
+    std.bytes.Bytes.into_vec(out)
 }
 
 /// Images under everything, even cell backgrounds.
 const BELOW_BG: i32 = -1073741824
 
-priv fn Renderer.draw_images(r: Renderer, images: [ImageQuad], from: i64, to: i64) needs { Gl } {
+priv fn Renderer.draw_images(mut r: Renderer, images: [ImageQuad], from: i64, to: i64) needs { Vk, Sys, std.Unsafe } {
     for q in images {
         let z = q.z.to_i64()
         if z >= from && z < to {
-            if r.textures.lookup(q.serial) is .Some(t) { draw_quads([q.quad], t) }
+            if r.textures.lookup(q.serial) is .Some(t) { r.draw_quads([q.quad], t) }
         }
     }
 }
@@ -630,24 +816,26 @@ priv fn Renderer.draw_images(r: Renderer, images: [ImageQuad], from: i64, to: i6
 /// in drawing order.
 pub fn Renderer.draw_term(
     mut r: Renderer, id: u32, t: vt.Terminal, sized: [SizedText], mut fonts: Fonts, move look: Look, images: [ImageQuad],
-) needs { Gl, Ft, Fc, std.Unsafe } {
+) needs { Vk, Sys, Ft, Fc, std.Unsafe } {
     let color = look.cursor_color
     let trail = look.trail
     let area = look.area
     let bar = look.scrollbar_quad(t, fonts.metrics)
     r.prepare(id, t, sized, mut fonts, move look)
     if bar is .Some(q) { r.fg.push(q) }
-    Gl.enable(SCISSOR_TEST)
-    Gl.scissor(
-        area.x.to_i32(), r.height.to_i32() - (area.y + area.h).to_i32(), area.w.to_i32(), area.h.to_i32(),
-    )
+    r.clip(area.x.to_i32(), (area.y + area.h).to_i32() - area.h.to_i32(), area.w.to_i32(), area.h.to_i32())
+    let atlas = r.texture
+    let bg = std.mem.take(mut r.bg)
+    let fg = std.mem.take(mut r.fg)
     r.draw_images(images, -0x8000_0000, BELOW_BG.to_i64())
-    draw_quads(r.bg, r.texture)
+    r.draw_quads(bg, atlas)
     if trail is .Some(c) { r.draw_corners(c, color) }
     r.draw_images(images, BELOW_BG.to_i64(), 0)
-    draw_quads(r.fg, r.texture)
+    r.draw_quads(fg, atlas)
     r.draw_images(images, 0, 0x8000_0000)
-    Gl.disable(SCISSOR_TEST)
+    r.bg = bg
+    r.fg = fg
+    r.clip(0, 0, r.width.to_i32(), r.height.to_i32())
 }
 
 priv fn Look.scrollbar_quad(l: Look, t: vt.Terminal, m: Metrics) -> Option<Quad> {
@@ -667,7 +855,7 @@ priv fn Look.scrollbar_quad(l: Look, t: vt.Terminal, m: Metrics) -> Option<Quad>
 /// Fills `bg` and `fg`, making anew only the rows that changed.
 priv fn Renderer.prepare(
     mut r: Renderer, id: u32, t: vt.Terminal, sized: [SizedText], mut fonts: Fonts, move look: Look,
-) needs { Gl, Ft, Fc, std.Unsafe } {
+) needs { Vk, Sys, Ft, Fc, std.Unsafe } {
     let rows = t.rows()
     let old = Built { id, look, cols: t.cols(), instance: t.instance_id(), rows: [] }
     for i in 0..r.built.len() {
@@ -699,7 +887,8 @@ priv fn Renderer.prepare(
         }
     }
 
-    for attempt in 0..2 {
+    // A full atlas grows twice at most, and is then emptied once.
+    for attempt in 0..4 {
         r.atlas.full = false
         for y in 0..rows {
             let sig = old.look.row_sig(t, y)
@@ -713,8 +902,8 @@ priv fn Renderer.prepare(
             old.rows[y].bg = bg
             old.rows[y].fg = fg
         }
-        if !r.atlas.full || attempt == 1 { break }
-        r.clear_glyphs()
+        if !r.atlas.full || attempt == 3 { break }
+        r.grow_atlas()
         for row in mut old.rows { row.sig = .None }
     }
 
@@ -772,7 +961,7 @@ priv fn color_of(t: vt.Terminal, c: vt.Color, fg: bool) -> vt.Rgb {
 priv fn Renderer.build_row(
     mut r: Renderer, t: vt.Terminal, sized: [SizedText], mut fonts: Fonts, look: Look, y: u64, sig: RowSig,
     mut bg_out: Vec<Quad>, mut fg_out: Vec<Quad>,
-) needs { Gl, Ft, Fc, std.Unsafe } {
+) needs { Vk, Sys, Ft, Fc, std.Unsafe } {
     let m = fonts.metrics
     let (cw, ch) = (m.cell_w.to_f32(), m.cell_h.to_f32())
     let left = look.area.x + look.pad
@@ -911,7 +1100,7 @@ priv fn Renderer.build_row(
 /// Queues text with its own size (OSC 66), whose block starts at column position `px`.
 priv fn Renderer.push_sized(
     mut r: Renderer, mut fonts: Fonts, mut out: Vec<Quad>, s: SizedText, face: u32, px: f32, ink: u32,
-) needs { Gl, Ft, Fc, std.Unsafe } {
+) needs { Vk, Sys, Ft, Fc, std.Unsafe } {
     let m = fonts.metrics
     let (cw, ch) = (m.cell_w.to_f32(), m.cell_h.to_f32())
     let scale = s.font_scale()
@@ -937,7 +1126,7 @@ priv fn Renderer.push_sized(
 }
 
 /// Draws rectangles, filled quadrilaterals and text, in order.
-pub fn Renderer.draw_shapes(mut r: Renderer, mut fonts: Fonts, shapes: [Drawn]) needs { Gl, Ft, Fc, std.Unsafe } {
+pub fn Renderer.draw_shapes(mut r: Renderer, mut fonts: Fonts, shapes: [Drawn]) needs { Vk, Sys, Ft, Fc, std.Unsafe } {
     let out: Vec<Quad> = []
     let baseline = fonts.metrics.baseline.to_f32()
     let cw = fonts.metrics.cell_w.to_f32()
@@ -945,7 +1134,7 @@ pub fn Renderer.draw_shapes(mut r: Renderer, mut fonts: Fonts, shapes: [Drawn]) 
         match s {
             .Fill(a, color) => out.push(Quad { x: a.x, y: a.y, w: a.w, h: a.h, color: pack(color, 255) }),
             .Poly(corners, color) => {
-                draw_quads(out, r.texture)
+                r.draw_quads(out, r.texture)
                 out.clear()
                 r.draw_corners(corners, color)
             }
@@ -962,5 +1151,5 @@ pub fn Renderer.draw_shapes(mut r: Renderer, mut fonts: Fonts, shapes: [Drawn]) 
             }
         }
     }
-    draw_quads(out, r.texture)
+    r.draw_quads(out, r.texture)
 }

@@ -1,0 +1,670 @@
+/// Vulkan, called directly. Its structures are built in C memory, at the offsets the C headers
+/// give their fields on 64-bit systems.
+namespace terminal
+
+pub extern service Vk {
+    fn create_instance(info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateInstance"
+    fn physical_devices(instance: u64, @ptr mut n: [u32], out: u64) -> i32 = "vkEnumeratePhysicalDevices"
+    fn device_properties(physical: u64, out: u64) = "vkGetPhysicalDeviceProperties"
+    fn queue_families(physical: u64, @ptr mut n: [u32], out: u64) = "vkGetPhysicalDeviceQueueFamilyProperties"
+    fn memory_properties(physical: u64, out: u64) = "vkGetPhysicalDeviceMemoryProperties"
+    fn surface_support(physical: u64, family: u32, surface: u64, @ptr mut out: [u32]) -> i32 = "vkGetPhysicalDeviceSurfaceSupportKHR"
+    fn surface_capabilities(physical: u64, surface: u64, out: u64) -> i32 = "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
+    fn surface_formats(physical: u64, surface: u64, @ptr mut n: [u32], out: u64) -> i32 = "vkGetPhysicalDeviceSurfaceFormatsKHR"
+    fn present_modes(physical: u64, surface: u64, @ptr mut n: [u32], out: u64) -> i32 = "vkGetPhysicalDeviceSurfacePresentModesKHR"
+    fn wayland_surface(instance: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateWaylandSurfaceKHR"
+    fn create_device(physical: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateDevice"
+    fn device_queue(device: u64, family: u32, index: u32, @ptr mut out: [u64]) = "vkGetDeviceQueue"
+    fn wait_idle(device: u64) -> i32 = "vkDeviceWaitIdle"
+    fn create_swapchain(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateSwapchainKHR"
+    fn destroy_swapchain(device: u64, swapchain: u64, alloc: u64) = "vkDestroySwapchainKHR"
+    fn swapchain_images(device: u64, swapchain: u64, @ptr mut n: [u32], out: u64) -> i32 = "vkGetSwapchainImagesKHR"
+    fn acquire(device: u64, swapchain: u64, timeout: u64, semaphore: u64, fence: u64, @ptr mut index: [u32]) -> i32 = "vkAcquireNextImageKHR"
+    fn present(queue: u64, info: u64) -> i32 = "vkQueuePresentKHR"
+    fn create_image(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateImage"
+    fn destroy_image(device: u64, image: u64, alloc: u64) = "vkDestroyImage"
+    fn image_requirements(device: u64, image: u64, out: u64) = "vkGetImageMemoryRequirements"
+    fn bind_image(device: u64, image: u64, memory: u64, at: u64) -> i32 = "vkBindImageMemory"
+    fn create_view(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateImageView"
+    fn destroy_view(device: u64, view: u64, alloc: u64) = "vkDestroyImageView"
+    fn create_sampler(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateSampler"
+    fn allocate(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkAllocateMemory"
+    fn free_memory(device: u64, memory: u64, alloc: u64) = "vkFreeMemory"
+    fn map(device: u64, memory: u64, at: u64, size: u64, flags: u32, @ptr mut out: [u64]) -> i32 = "vkMapMemory"
+    fn create_buffer(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateBuffer"
+    fn destroy_buffer(device: u64, buffer: u64, alloc: u64) = "vkDestroyBuffer"
+    fn buffer_requirements(device: u64, buffer: u64, out: u64) = "vkGetBufferMemoryRequirements"
+    fn bind_buffer(device: u64, buffer: u64, memory: u64, at: u64) -> i32 = "vkBindBufferMemory"
+    fn create_render_pass(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateRenderPass"
+    fn create_framebuffer(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateFramebuffer"
+    fn destroy_framebuffer(device: u64, framebuffer: u64, alloc: u64) = "vkDestroyFramebuffer"
+    fn create_shader(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateShaderModule"
+    fn create_set_layout(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateDescriptorSetLayout"
+    fn create_pipeline_layout(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreatePipelineLayout"
+    fn create_pipelines(device: u64, cache: u64, n: u32, infos: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateGraphicsPipelines"
+    fn create_set_pool(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateDescriptorPool"
+    fn destroy_set_pool(device: u64, pool: u64, alloc: u64) = "vkDestroyDescriptorPool"
+    fn allocate_sets(device: u64, info: u64, @ptr mut out: [u64]) -> i32 = "vkAllocateDescriptorSets"
+    fn update_sets(device: u64, n: u32, writes: u64, copies: u32, copy: u64) = "vkUpdateDescriptorSets"
+    fn create_command_pool(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateCommandPool"
+    fn allocate_commands(device: u64, info: u64, @ptr mut out: [u64]) -> i32 = "vkAllocateCommandBuffers"
+    fn begin(commands: u64, info: u64) -> i32 = "vkBeginCommandBuffer"
+    fn end(commands: u64) -> i32 = "vkEndCommandBuffer"
+    fn begin_pass(commands: u64, info: u64, contents: u32) = "vkCmdBeginRenderPass"
+    fn end_pass(commands: u64) = "vkCmdEndRenderPass"
+    fn bind_pipeline(commands: u64, point: u32, pipeline: u64) = "vkCmdBindPipeline"
+    fn bind_sets(commands: u64, point: u32, layout: u64, first: u32, n: u32, @ptr sets: [u64], dynamic: u32, offsets: u64) = "vkCmdBindDescriptorSets"
+    fn bind_vertices(commands: u64, first: u32, n: u32, @ptr buffers: [u64], @ptr offsets: [u64]) = "vkCmdBindVertexBuffers"
+    fn push(commands: u64, layout: u64, stages: u32, at: u32, size: u32, @ptr values: [f32]) = "vkCmdPushConstants"
+    fn set_viewport(commands: u64, first: u32, n: u32, @ptr viewport: [f32]) = "vkCmdSetViewport"
+    fn set_scissor(commands: u64, first: u32, n: u32, @ptr rect: [i32]) = "vkCmdSetScissor"
+    fn draw(commands: u64, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) = "vkCmdDraw"
+    fn barrier(commands: u64, from: u32, to: u32, flags: u32, n_memory: u32, memory: u64, n_buffers: u32, buffers: u64, n_images: u32, images: u64) = "vkCmdPipelineBarrier"
+    fn copy_to_image(commands: u64, buffer: u64, image: u64, layout: u32, n: u32, regions: u64) = "vkCmdCopyBufferToImage"
+    fn copy_to_buffer(commands: u64, image: u64, layout: u32, buffer: u64, n: u32, regions: u64) = "vkCmdCopyImageToBuffer"
+    fn create_semaphore(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateSemaphore"
+    fn create_fence(device: u64, info: u64, alloc: u64, @ptr mut out: [u64]) -> i32 = "vkCreateFence"
+    fn wait_fences(device: u64, n: u32, @ptr fences: [u64], all: u32, timeout: u64) -> i32 = "vkWaitForFences"
+    fn reset_fences(device: u64, n: u32, @ptr fences: [u64]) -> i32 = "vkResetFences"
+    fn fence_status(device: u64, fence: u64) -> i32 = "vkGetFenceStatus"
+    fn submit(queue: u64, n: u32, infos: u64, fence: u64) -> i32 = "vkQueueSubmit"
+}
+
+pub const FORMAT_RGBA: u32 = 37
+pub const FORMAT_BGRA: u32 = 44
+const FORMAT_FLOAT: u32 = 100
+const FORMAT_FLOAT2: u32 = 103
+const FORMAT_FLOAT4: u32 = 109
+
+/// Image layouts.
+pub const UNDEFINED: u32 = 0
+pub const ATTACHMENT: u32 = 2
+pub const SAMPLED: u32 = 5
+pub const COPY_FROM: u32 = 6
+pub const COPY_TO: u32 = 7
+pub const PRESENTED: u32 = 1000001002
+
+/// Image and buffer usage.
+const USE_COPY_FROM: u32 = 1
+const USE_COPY_TO: u32 = 2
+const USE_SAMPLED: u32 = 4
+const USE_ATTACHMENT: u32 = 16
+pub const BUFFER_COPY_FROM: u32 = 1
+pub const BUFFER_COPY_TO: u32 = 2
+pub const BUFFER_VERTICES: u32 = 128
+
+/// Memory the device keeps, and memory we can write to.
+const MEMORY_DEVICE: u32 = 1
+const MEMORY_MAPPED: u32 = 6
+
+pub const NEAREST: u32 = 0
+pub const LINEAR: u32 = 1
+pub const REPEAT: u32 = 0
+pub const CLAMP: u32 = 2
+
+const VERTEX_STAGE: u32 = 1
+const FRAGMENT_STAGE: u32 = 16
+/// The stages that read the push constants.
+pub const BOTH_STAGES: u32 = 17
+/// Bytes of push constants: the viewport's size and a color.
+pub const PUSHED: u32 = 32
+
+pub const TIMEOUT: i32 = 2
+pub const NOT_READY: i32 = 1
+pub const OUT_OF_DATE: i32 = -1000001004
+
+pub fn w32(at: u64, v: u32) needs { std.Unsafe } { poke<u32>(at, v) }
+
+pub fn w64(at: u64, v: u64) needs { std.Unsafe } { poke<u64>(at, v) }
+
+pub fn wf(at: u64, v: f32) needs { std.Unsafe } { poke<f32>(at, v) }
+
+/// C memory for the structures of one call: zeroed, and freed together.
+pub struct Scratch { blocks: Vec<u64> }
+
+pub fn Scratch.new() -> Scratch { Scratch { blocks: [] } }
+
+pub fn Scratch.rec(mut s: Scratch, size: u64) -> u64 needs { Sys } {
+    let p = Sys.calloc(1, std.num.max(size, 8))
+    s.blocks.push(p)
+    p
+}
+
+/// A handle or an address by itself, for where C wants a pointer to one.
+pub fn Scratch.word(mut s: Scratch, v: u64) -> u64 needs { Sys, std.Unsafe } {
+    let p = s.rec(8)
+    w64(p, v)
+    p
+}
+
+pub fn Scratch.text(mut s: Scratch, text: str) -> u64 needs { Sys, std.Unsafe } {
+    let p = c_text(text)
+    s.blocks.push(p)
+    p
+}
+
+pub fn Scratch.free(mut s: Scratch) needs { Sys } {
+    for p in s.blocks { Sys.free(p) }
+    s.blocks.clear()
+}
+
+pub fn must(code: i32, what: str) fails { RenderError } {
+    if code < 0 { fail RenderError { message: "$what failed with $code" } }
+}
+
+/// Memory we can write to, and the buffer over it.
+@derive(Copy)
+pub struct Buffer {
+    pub buffer: u64 = 0
+    pub memory: u64 = 0
+    /// Where it is mapped.
+    pub at: u64 = 0
+    pub size: u64 = 0
+}
+
+/// An image that quads are filled from.
+@derive(Copy)
+pub struct Texture {
+    pub image: u64 = 0
+    pub memory: u64 = 0
+    pub view: u64 = 0
+    pub pool: u64 = 0
+    /// What a draw binds; 0 if the image could not be made.
+    pub set: u64 = 0
+}
+
+/// The device, and what making things on it takes.
+pub struct Gpu {
+    pub instance: u64
+    pub physical: u64
+    pub device: u64
+    pub queue: u64
+    pub family: u32
+    /// The properties of each kind of memory.
+    memory: Vec<u32>
+    pub set_layout: u64
+}
+
+/// Connects to the first graphics card that can draw (on the surface, with a window), preferring
+/// a real one to a software renderer. Returns the surface too, or 0.
+pub fn Gpu.open(target: Target) -> (Gpu, u64) needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let m = Scratch.new()
+    let windowed = target is .Window { .. }
+    let app = m.rec(48)
+    w64(app + 16, m.text("terminal"))
+    w32(app + 44, 0x400000)
+    let info = m.rec(64)
+    w32(info, 1)
+    w64(info + 24, app)
+    if windowed {
+        let names = m.rec(16)
+        w64(names, m.text("VK_KHR_surface"))
+        w64(names + 8, m.text("VK_KHR_wayland_surface"))
+        w32(info + 48, 2)
+        w64(info + 56, names)
+    }
+    let out: [u64; 1] = [0]
+    if Vk.create_instance(info, 0, mut out) < 0 { fail RenderError { message: "no Vulkan driver for this system" } }
+    let instance = out[0]
+
+    let surface: u64 = 0
+    if target is .Window { display, window } {
+        let s = m.rec(40)
+        w32(s, 1000006000)
+        w64(s + 24, display)
+        w64(s + 32, window)
+        must(Vk.wayland_surface(instance, s, 0, mut out), "vkCreateWaylandSurfaceKHR")?
+        surface = out[0]
+    }
+
+    let n: [u32; 1] = [0]
+    let _ = Vk.physical_devices(instance, mut n, 0)
+    let devices = m.rec(n[0].to_u64() * 8)
+    let _ = Vk.physical_devices(instance, mut n, devices)
+    let found: Option<(u64, u32)> = .None
+    let software = true
+    for i in 0..n[0].to_u64() {
+        let physical = peek<u64>(devices + i * 8)
+        let properties = m.rec(824)
+        Vk.device_properties(physical, properties)
+        let cpu = peek<u32>(properties + 16) == 4
+        let count: [u32; 1] = [0]
+        Vk.queue_families(physical, mut count, 0)
+        let families = m.rec(count[0].to_u64() * 24)
+        Vk.queue_families(physical, mut count, families)
+        for f in 0..count[0].to_u64() {
+            if peek<u32>(families + f * 24) & 1 == 0 { continue }
+            if surface != 0 {
+                let can: [u32; 1] = [0]
+                if Vk.surface_support(physical, f.to_u32(), surface, mut can) < 0 || can[0] == 0 { continue }
+            }
+            if found is .None || (software && !cpu) {
+                found = .Some((physical, f.to_u32()))
+                software = cpu
+            }
+            break
+        }
+    }
+    let .Some((physical, family)) = found else { fail RenderError { message: "no graphics card that Vulkan can draw with" } }
+
+    let priority = m.rec(4)
+    wf(priority, 1.0)
+    let queue = m.rec(40)
+    w32(queue, 2)
+    w32(queue + 20, family)
+    w32(queue + 24, 1)
+    w64(queue + 32, priority)
+    let device = m.rec(72)
+    w32(device, 3)
+    w32(device + 20, 1)
+    w64(device + 24, queue)
+    if windowed {
+        w32(device + 48, 1)
+        w64(device + 56, m.word(m.text("VK_KHR_swapchain")))
+    }
+    must(Vk.create_device(physical, device, 0, mut out), "vkCreateDevice")?
+    let g = Gpu { instance, physical, device: out[0], queue: 0, family, memory: [], set_layout: 0 }
+    Vk.device_queue(g.device, family, 0, mut out)
+    g.queue = out[0]
+
+    let kinds = m.rec(520)
+    Vk.memory_properties(physical, kinds)
+    for i in 0..peek<u32>(kinds).to_u64() { g.memory.push(peek<u32>(kinds + 4 + i * 8)) }
+
+    // What a draw binds: one image with its sampler.
+    let binding = m.rec(24)
+    w32(binding + 4, 1)
+    w32(binding + 8, 1)
+    w32(binding + 12, FRAGMENT_STAGE)
+    let layout = m.rec(32)
+    w32(layout, 32)
+    w32(layout + 20, 1)
+    w64(layout + 24, binding)
+    must(Vk.create_set_layout(g.device, layout, 0, mut out), "vkCreateDescriptorSetLayout")?
+    g.set_layout = out[0]
+    m.free()
+    (g, surface)
+}
+
+/// The kind of memory to ask for: one of `bits` with the properties `want`.
+priv fn Gpu.kind(g: Gpu, bits: u32, want: u32) -> u32 fails { RenderError } {
+    for i in 0..g.memory.len() {
+        if bits >> i.to_u32() & 1 == 1 && g.memory[i] & want == want { return i.to_u32() }
+    }
+    fail RenderError { message: "the graphics card has no memory of the kind needed" }
+}
+
+/// `size` bytes of memory of one of the kinds in `bits`.
+priv fn Gpu.memory_for(g: Gpu, size: u64, bits: u32, want: u32) -> u64 needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let kind = g.kind(bits, want)?
+    let info = Sys.calloc(1, 32)
+    w32(info, 5)
+    w64(info + 16, size)
+    w32(info + 24, kind)
+    let out: [u64; 1] = [0]
+    let code = Vk.allocate(g.device, info, 0, mut out)
+    Sys.free(info)
+    must(code, "vkAllocateMemory")?
+    out[0]
+}
+
+/// A buffer we can write to.
+pub fn Gpu.buffer(g: Gpu, size: u64, usage: u32) -> Buffer needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let m = Scratch.new()
+    let info = m.rec(56)
+    w32(info, 12)
+    w64(info + 24, size)
+    w32(info + 32, usage)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_buffer(g.device, info, 0, mut out)
+    let b = Buffer { buffer: out[0], size }
+    let needs = Sys.calloc(1, 24)
+    if code >= 0 { Vk.buffer_requirements(g.device, b.buffer, needs) }
+    let (size_needed, bits) = (peek<u64>(needs), peek<u32>(needs + 16))
+    Sys.free(needs)
+    m.free()
+    must(code, "vkCreateBuffer")?
+    b.memory = g.memory_for(size_needed, bits, MEMORY_MAPPED)?
+    must(Vk.bind_buffer(g.device, b.buffer, b.memory, 0), "vkBindBufferMemory")?
+    must(Vk.map(g.device, b.memory, 0, size, 0, mut out), "vkMapMemory")?
+    b.at = out[0]
+    b
+}
+
+pub fn Gpu.drop_buffer(g: Gpu, b: Buffer) needs { Vk } {
+    if b.buffer != 0 { Vk.destroy_buffer(g.device, b.buffer, 0) }
+    if b.memory != 0 { Vk.free_memory(g.device, b.memory, 0) }
+}
+
+/// An image and the memory under it.
+pub fn Gpu.image(g: Gpu, w: u32, h: u32, format: u32, usage: u32) -> (u64, u64) needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let m = Scratch.new()
+    let info = m.rec(88)
+    w32(info, 14)
+    w32(info + 20, 1)
+    w32(info + 24, format)
+    w32(info + 28, w)
+    w32(info + 32, h)
+    w32(info + 36, 1)
+    w32(info + 40, 1)
+    w32(info + 44, 1)
+    w32(info + 48, 1)
+    w32(info + 56, usage)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_image(g.device, info, 0, mut out)
+    let image = out[0]
+    let needs = Sys.calloc(1, 24)
+    if code >= 0 { Vk.image_requirements(g.device, image, needs) }
+    let (size_needed, bits) = (peek<u64>(needs), peek<u32>(needs + 16))
+    Sys.free(needs)
+    m.free()
+    must(code, "vkCreateImage")?
+    let memory = g.memory_for(size_needed, bits, MEMORY_DEVICE) catch { RenderError { .. } => g.memory_for(size_needed, bits, 0)? }
+    must(Vk.bind_image(g.device, image, memory, 0), "vkBindImageMemory")?
+    (image, memory)
+}
+
+pub fn Gpu.view(g: Gpu, image: u64, format: u32) -> u64 needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let info = Sys.calloc(1, 80)
+    w32(info, 15)
+    w64(info + 24, image)
+    w32(info + 32, 1)
+    w32(info + 36, format)
+    w32(info + 56, 1)
+    w32(info + 64, 1)
+    w32(info + 72, 1)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_view(g.device, info, 0, mut out)
+    Sys.free(info)
+    must(code, "vkCreateImageView")?
+    out[0]
+}
+
+/// An image to draw from, premultiplied RGBA, read through `sampler`. Its layout is still
+/// undefined.
+pub fn Gpu.texture(g: Gpu, w: u32, h: u32, sampler: u64) -> Texture needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let (image, memory) = g.image(w, h, FORMAT_RGBA, USE_SAMPLED | USE_COPY_TO)?
+    let t = Texture { image, memory }
+    t.view = g.view(image, FORMAT_RGBA)?
+    let m = Scratch.new()
+    let size = m.rec(8)
+    w32(size, 1)
+    w32(size + 4, 1)
+    let pool = m.rec(40)
+    w32(pool, 33)
+    w32(pool + 20, 1)
+    w32(pool + 24, 1)
+    w64(pool + 32, size)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_set_pool(g.device, pool, 0, mut out)
+    t.pool = out[0]
+    if code >= 0 {
+        let sets = m.rec(40)
+        w32(sets, 34)
+        w64(sets + 16, t.pool)
+        w32(sets + 24, 1)
+        w64(sets + 32, m.word(g.set_layout))
+        code = Vk.allocate_sets(g.device, sets, mut out)
+    }
+    if code >= 0 {
+        let shown = m.rec(24)
+        w64(shown, sampler)
+        w64(shown + 8, t.view)
+        w32(shown + 16, SAMPLED)
+        let write = m.rec(64)
+        w32(write, 35)
+        w64(write + 16, out[0])
+        w32(write + 32, 1)
+        w32(write + 36, 1)
+        w64(write + 40, shown)
+        Vk.update_sets(g.device, 1, write, 0, 0)
+        t.set = out[0]
+    }
+    m.free()
+    must(code, "making a descriptor set")?
+    t
+}
+
+pub fn Gpu.drop_texture(g: Gpu, t: Texture) needs { Vk } {
+    if t.pool != 0 { Vk.destroy_set_pool(g.device, t.pool, 0) }
+    if t.view != 0 { Vk.destroy_view(g.device, t.view, 0) }
+    if t.image != 0 { Vk.destroy_image(g.device, t.image, 0) }
+    if t.memory != 0 { Vk.free_memory(g.device, t.memory, 0) }
+}
+
+pub fn Gpu.sampler(g: Gpu, filter: u32, wrap: u32) -> u64 needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let info = Sys.calloc(1, 80)
+    w32(info, 31)
+    w32(info + 20, filter)
+    w32(info + 24, filter)
+    w32(info + 32, wrap)
+    w32(info + 36, wrap)
+    w32(info + 40, wrap)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_sampler(g.device, info, 0, mut out)
+    Sys.free(info)
+    must(code, "vkCreateSampler")?
+    out[0]
+}
+
+/// A pass that clears one image of `format`, draws on it and leaves it in the layout `after`.
+pub fn Gpu.pass(g: Gpu, format: u32, after: u32) -> u64 needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let m = Scratch.new()
+    let image = m.rec(36)
+    w32(image + 4, format)
+    w32(image + 8, 1)
+    w32(image + 12, 1)
+    w32(image + 20, 2)
+    w32(image + 24, 1)
+    w32(image + 32, after)
+    let drawn = m.rec(8)
+    w32(drawn + 4, ATTACHMENT)
+    let part = m.rec(72)
+    w32(part + 24, 1)
+    w64(part + 32, drawn)
+    let info = m.rec(64)
+    w32(info, 38)
+    w32(info + 20, 1)
+    w64(info + 24, image)
+    w32(info + 32, 1)
+    w64(info + 40, part)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_render_pass(g.device, info, 0, mut out)
+    m.free()
+    must(code, "vkCreateRenderPass")?
+    out[0]
+}
+
+pub fn Gpu.framebuffer(g: Gpu, pass: u64, view: u64, w: u32, h: u32) -> u64 needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let m = Scratch.new()
+    let info = m.rec(64)
+    w32(info, 37)
+    w64(info + 24, pass)
+    w32(info + 32, 1)
+    w64(info + 40, m.word(view))
+    w32(info + 48, w)
+    w32(info + 52, h)
+    w32(info + 56, 1)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_framebuffer(g.device, info, 0, mut out)
+    m.free()
+    must(code, "vkCreateFramebuffer")?
+    out[0]
+}
+
+/// How shaders are given the frame's constants and the image to draw from.
+pub fn Gpu.pipeline_layout(g: Gpu) -> u64 needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let m = Scratch.new()
+    let range = m.rec(12)
+    w32(range, BOTH_STAGES)
+    w32(range + 8, PUSHED)
+    let info = m.rec(48)
+    w32(info, 30)
+    w32(info + 20, 1)
+    w64(info + 24, m.word(g.set_layout))
+    w32(info + 32, 1)
+    w64(info + 40, range)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_pipeline_layout(g.device, info, 0, mut out)
+    m.free()
+    must(code, "vkCreatePipelineLayout")?
+    out[0]
+}
+
+priv fn Gpu.shader(g: Gpu, words: [u32]) -> u64 needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let code = Sys.malloc(words.len() * 4)
+    for i in 0..words.len() { w32(code + i * 4, words[i]) }
+    let info = Sys.calloc(1, 40)
+    w32(info, 16)
+    w64(info + 24, words.len() * 4)
+    w64(info + 32, code)
+    let out: [u64; 1] = [0]
+    let made = Vk.create_shader(g.device, info, 0, mut out)
+    Sys.free(info)
+    Sys.free(code)
+    must(made, "vkCreateShaderModule")?
+    out[0]
+}
+
+/// A pipeline drawing strips of four corners, blended as premultiplied color. `quads`: one
+/// `Quad` an instance; otherwise four positions.
+pub fn Gpu.pipeline(g: Gpu, pass: u64, layout: u64, vertex: [u32], fragment: [u32], quads: bool) -> u64
+    needs { Vk, Sys, std.Unsafe } fails { RenderError } {
+    let m = Scratch.new()
+    let name = m.text("main")
+    let stages = m.rec(96)
+    w32(stages, 18)
+    w32(stages + 20, VERTEX_STAGE)
+    w64(stages + 24, g.shader(vertex)?)
+    w64(stages + 32, name)
+    w32(stages + 48, 18)
+    w32(stages + 68, FRAGMENT_STAGE)
+    w64(stages + 72, g.shader(fragment)?)
+    w64(stages + 80, name)
+
+    let binding = m.rec(12)
+    let fields = m.rec(64)
+    let count: u32 = 1
+    if quads {
+        w32(binding + 4, QUAD_BYTES.to_u32())
+        w32(binding + 8, 1)
+        // Location, binding, format, offset.
+        let all: [(u32, u32); 4] = [(FORMAT_FLOAT4, 0), (FORMAT_FLOAT4, 16), (FORMAT_RGBA, 32), (FORMAT_FLOAT, 36)]
+        count = 0
+        for f in all {
+            let at = fields + count.to_u64() * 16
+            w32(at, count)
+            w32(at + 8, f.0)
+            w32(at + 12, f.1)
+            count += 1
+        }
+    } else {
+        w32(binding + 4, 8)
+        w32(fields + 8, FORMAT_FLOAT2)
+    }
+    let input = m.rec(48)
+    w32(input, 19)
+    w32(input + 20, 1)
+    w64(input + 24, binding)
+    w32(input + 32, count)
+    w64(input + 40, fields)
+    let assembly = m.rec(32)
+    w32(assembly, 20)
+    w32(assembly + 20, 4)
+    // The viewport and the clip are set while drawing.
+    let viewport = m.rec(48)
+    w32(viewport, 22)
+    w32(viewport + 20, 1)
+    w32(viewport + 32, 1)
+    let raster = m.rec(64)
+    w32(raster, 23)
+    wf(raster + 56, 1.0)
+    let samples = m.rec(48)
+    w32(samples, 24)
+    w32(samples + 20, 1)
+    let blend = m.rec(32)
+    w32(blend, 1)
+    w32(blend + 4, 1)
+    w32(blend + 8, 7)
+    w32(blend + 16, 1)
+    w32(blend + 20, 7)
+    w32(blend + 28, 15)
+    let blending = m.rec(56)
+    w32(blending, 26)
+    w32(blending + 28, 1)
+    w64(blending + 32, blend)
+    let changing = m.rec(8)
+    w32(changing + 4, 1)
+    let dynamic = m.rec(32)
+    w32(dynamic, 27)
+    w32(dynamic + 20, 2)
+    w64(dynamic + 24, changing)
+    let info = m.rec(144)
+    w32(info, 28)
+    w32(info + 20, 2)
+    w64(info + 24, stages)
+    w64(info + 32, input)
+    w64(info + 40, assembly)
+    w64(info + 56, viewport)
+    w64(info + 64, raster)
+    w64(info + 72, samples)
+    w64(info + 88, blending)
+    w64(info + 96, dynamic)
+    w64(info + 104, layout)
+    w64(info + 112, pass)
+    poke<i32>(info + 136, -1)
+    let out: [u64; 1] = [0]
+    let code = Vk.create_pipelines(g.device, 0, 1, info, 0, mut out)
+    m.free()
+    must(code, "vkCreateGraphicsPipelines")?
+    out[0]
+}
+
+/// Changes an image's layout between the ones above.
+pub fn move_layout(commands: u64, image: u64, from: u32, to: u32) needs { Vk, Sys, std.Unsafe } {
+    let b = Sys.calloc(1, 72)
+    w32(b, 45)
+    w32(b + 16, access_of(from))
+    w32(b + 20, access_of(to))
+    w32(b + 24, from)
+    w32(b + 28, to)
+    w32(b + 32, 0xffff_ffff)
+    w32(b + 36, 0xffff_ffff)
+    w64(b + 40, image)
+    w32(b + 48, 1)
+    w32(b + 56, 1)
+    w32(b + 64, 1)
+    Vk.barrier(commands, stage_of(from), stage_of(to), 0, 0, 0, 0, 0, 1, b)
+    Sys.free(b)
+}
+
+priv fn access_of(layout: u32) -> u32 {
+    match layout {
+        SAMPLED => 32,
+        COPY_FROM => 2048,
+        COPY_TO => 4096,
+        _ => 0,
+    }
+}
+
+priv fn stage_of(layout: u32) -> u32 {
+    match layout {
+        SAMPLED => 128,
+        COPY_FROM | COPY_TO => 4096,
+        _ => 1,
+    }
+}
+
+/// One region of a copy between a buffer (from `at`) and an image.
+pub fn copy_region(at: u64, x: u32, y: u32, w: u32, h: u32) -> u64 needs { Sys, std.Unsafe } {
+    let r = Sys.calloc(1, 56)
+    w64(r, at)
+    w32(r + 16, 1)
+    w32(r + 28, 1)
+    w32(r + 32, x)
+    w32(r + 36, y)
+    w32(r + 44, w)
+    w32(r + 48, h)
+    w32(r + 52, 1)
+    r
+}

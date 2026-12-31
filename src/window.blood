@@ -26,7 +26,6 @@ pub struct Window {
     pub surface: u64
     pub role: u64
     pub toplevel: u64
-    egl: u64
     pub frame: u64 = 0
     /// The serial of the pointer's entry, for its shape.
     pub entered: u32 = 0
@@ -52,7 +51,7 @@ pub fn Window.open(app_id: str, title: str, w: u32, h: u32, token: str) -> Windo
     let viewporter = c.bind("wp_viewporter", 1)
     let scales = c.bind("wp_fractional_scale_manager_v1", 1)
     let win = Window {
-        c, compositor, shm, shell, seat, data_manager: manager, shapes: 0, viewporter, surface, role, toplevel, egl: 0,
+        c, compositor, shm, shell, seat, data_manager: manager, shapes: 0, viewporter, surface, role, toplevel,
     }
     win.shapes = win.c.bind("wp_cursor_shape_manager_v1", 1)
     if viewporter != 0 && scales != 0 {
@@ -69,17 +68,13 @@ pub fn Window.open(app_id: str, title: str, w: u32, h: u32, token: str) -> Windo
         let activation = win.c.bind("xdg_activation_v1", 1)
         win.c.send(activation, 2, [.Text(token.clone()), .Obj(surface)])
     }
-    win.egl = Wl.egl_window(surface, w.to_i32(), h.to_i32())
     win
 }
 
-pub fn Window.egl_window(w: Window) -> u64 { w.egl }
-
 pub fn Window.set_title(w: Window, title: str) needs { Wl, Sys, std.Unsafe } { w.c.send(w.toplevel, 2, [.Text(title.replace("\0", ""))]) }
 
-/// Sets the size in device pixels of what is drawn next, and in logical pixels of the window.
-pub fn Window.resize(w: Window, pw: u32, ph: u32, lw: u32, lh: u32, scale: f64) needs { Wl, Sys, std.Unsafe } {
-    Wl.egl_window_resize(w.egl, pw.to_i32(), ph.to_i32(), 0, 0)
+/// Sets the size of the window in logical pixels.
+pub fn Window.resize(w: Window, lw: u32, lh: u32, scale: f64) needs { Wl, Sys, std.Unsafe } {
     if w.viewport != 0 {
         w.c.send(w.viewport, 2, [.Int(lw.to_i32()), .Int(lh.to_i32())])
     } else {

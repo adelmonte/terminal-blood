@@ -3,7 +3,7 @@
 namespace frames
 
 /// The exit status.
-pub fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, terminal.Egl, terminal.Gl, terminal.Ft, terminal.Fc, std.Unsafe } {
+pub fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, terminal.Vk, terminal.Sys, terminal.Ft, terminal.Fc, std.Unsafe } {
     let problem = ""
     try { run(dir)? } catch {
         terminal.FontError { message } => problem = message,
@@ -18,7 +18,7 @@ pub fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, terminal.Egl, te
 const W: u32 = 900
 const H: u32 = 600
 
-priv fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio, terminal.Egl, terminal.Gl, terminal.Ft, terminal.Fc, std.Unsafe }
+priv fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio, terminal.Vk, terminal.Sys, terminal.Ft, terminal.Fc, std.Unsafe }
     fails { terminal.FontError, terminal.RenderError, std.sys.IoError } {
     let c = terminal.Config.new()
     c.font.family = "JetBrainsMonoNL NF"

@@ -2,7 +2,7 @@
 namespace terminal
 
 /// Everything outside the program that it uses.
-bundle Machine = { Sys, Wl, Xkb, Egl, Gl, Ft, Fc, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env }
+bundle Machine = { Sys, Wl, Xkb, Vk, Ft, Fc, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env }
 
 const MS: u64 = 1_000_000
 /// Longest a program may hold back drawing with synchronized output.
@@ -245,7 +245,7 @@ priv fn App.relayout(mut a: App) needs { Machine } {
     let pw = std.num.max(std.f64.round(a.width.to_f64() * a.scale).to_i64(), 1).to_u32()
     let ph = std.num.max(std.f64.round(a.height.to_f64() * a.scale).to_i64(), 1).to_u32()
     a.r.resize(pw, ph)
-    a.win.resize(pw, ph, a.width, a.height, a.scale)
+    a.win.resize(a.width, a.height, a.scale)
     a.layout_panes()
 }
 
@@ -419,9 +419,13 @@ priv fn App.draw(mut a: App) needs { Machine } {
         a.panes[i].s.dirty = false
     }
     a.r.draw_shapes(mut a.fonts, shapes)
-    a.r.finish()
-    a.frame_pending = true
     a.dirty = false
+    if !a.r.finish() {
+        // Nothing was shown: the callback asked for still has to come, and brings another try.
+        a.win.c.send(a.win.surface, 6, [])
+        a.dirty = true
+    }
+    a.frame_pending = true
 }
 
 /// Runs after every batch of events: answers the programs, does what they asked for, and draws if
@@ -794,6 +798,7 @@ priv fn App.event(mut a: App, e: WlEvent) needs { Machine } {
         a.win.frame = 0
         Wl.destroy(t)
         a.frame_pending = false
+        a.r.settle()
     } else if t == a.win.role {
         a.win.c.send(t, 4, [.Uint(e.uint(0))])
         a.configure()
@@ -1034,7 +1039,7 @@ pub fn run(move o: Options) needs { Machine } fails { Failure } {
     let (w, h) = (std.num.max(cfg.window.width, 1), std.num.max(cfg.window.height, 1))
     let win = Window.open(o.app_id, first_title, w, h, std.sys.Env.var("XDG_ACTIVATION_TOKEN") ?? "")?
     let fonts = Fonts.open(cfg.font, cfg.font.size, 1.0) catch { FontError { message } => fail Failure { message } }
-    let r = Renderer.open(.Window { display: win.c.display, window: win.egl_window() }, w, h) catch {
+    let r = Renderer.open(.Window { display: win.c.display, window: win.surface }, w, h) catch {
         RenderError { message } => fail Failure { message }
     }
     if !cfg.window.background_image.is_empty() {

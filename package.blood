@@ -4,8 +4,8 @@ Package {
     src: "src"
     deps: [Dep { name: "vt", source: .Blood, caps: [.Env] }, Dep { name: "toml", source: .Blood }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "image", source: .Blood }]
     ffi: Ffi {
-        symbols: ["egl*", "gl*", "FT_*", "Fc*", "wl_*", "xkb_*", "terminal_wl_event",
+        symbols: ["vk*", "FT_*", "Fc*", "wl_*", "xkb_*", "terminal_wl_event",
             "accept4", "bind", "calloc", "chmod", "close", "connect", "dlsym", "fcntl", "free", "ftruncate", "getpid", "grantpt", "ioctl", "kill", "listen", "malloc", "memcpy", "memfd_create", "pipe2", "poll", "posix_openpt", "posix_spawn_file_actions_addchdir_np", "posix_spawn_file_actions_adddup2", "posix_spawn_file_actions_addopen", "posix_spawn_file_actions_destroy", "posix_spawn_file_actions_init", "posix_spawnattr_init", "posix_spawnattr_setflags", "posix_spawnattr_setsigdefault", "posix_spawnp", "pread", "ptsname_r", "read", "realloc", "shutdown", "sigfillset", "signal", "socket", "strerror", "strlen", "tcgetattr", "tcgetpgrp", "tcsetattr", "unlockpt", "write"]
-        linux: Link { libs: ["EGL", "GLESv2", "freetype", "fontconfig", "wayland-client", "wayland-egl", "xkbcommon"], ld_flags: ["-L/usr/lib"] }
+        linux: Link { libs: ["vulkan", "freetype", "fontconfig", "wayland-client", "xkbcommon"], ld_flags: ["-L/usr/lib"] }
     }
 }

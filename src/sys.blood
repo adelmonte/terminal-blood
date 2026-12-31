@@ -8,6 +8,8 @@ pub extern service Sys {
     fn free(p: u64) = "free"
     fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
     fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_quads(to: u64, @ptr from: [Quad], n: u64) -> u64 = "memcpy"
+    fn copy_floats(to: u64, @ptr from: [f32], n: u64) -> u64 = "memcpy"
     fn strlen(p: u64) -> u64 = "strlen"
     fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     fn signal(n: i32, how: u64) -> u64 = "signal"

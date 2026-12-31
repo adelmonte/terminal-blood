@@ -17,9 +17,6 @@ pub extern service Wl {
     fn destroy(proxy: u64) = "wl_proxy_destroy"
     fn version(proxy: u64) -> u32 = "wl_proxy_get_version"
     fn add_dispatcher(proxy: u64, f: std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>, data: u64, user: u64) -> i32 = "wl_proxy_add_dispatcher"
-    fn egl_window(surface: u64, w: i32, h: i32) -> u64 = "wl_egl_window_create"
-    fn egl_window_resize(window: u64, w: i32, h: i32, dx: i32, dy: i32) = "wl_egl_window_resize"
-    fn egl_window_destroy(window: u64) = "wl_egl_window_destroy"
     @c_symbol("terminal_wl_event")
     fn event_address() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>
 }
