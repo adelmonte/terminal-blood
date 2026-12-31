@@ -6,7 +6,7 @@ const IMAGE_MAX: u64 = 400 << 20
 
 /// Reads the file or shared memory an image transfer names.
 pub fn read_transfer(r: vt.KittyTransferRequest) -> Result<Vec<u8>, vt.KittyTransferError> needs { std.sys.Fs } {
-    let path = r.path
+    let path = r.path.clone()
     let temporary = false
     match r.medium {
         .SharedMem => {
